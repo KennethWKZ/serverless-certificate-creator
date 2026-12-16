@@ -1128,3 +1128,113 @@ describe("one log line per failure (tagging and records)", () => {
     assert.equal(t.logs.filter((l) => /record/.test(l) && /could not/.test(l)).length, 1);
   });
 });
+
+describe("tags are applied before the no-zone fail-fast (round 7)", () => {
+  const onlyExternal = (cmd) => ({
+    Certificate: {
+      CertificateArn: cmd.input.CertificateArn,
+      Status: "PENDING_VALIDATION",
+      DomainValidationOptions: [
+        { DomainName: "extra.other.org", ResourceRecord: { ...record, Name: "_e.extra.other.org." }, ValidationStatus: "PENDING_VALIDATION" },
+      ],
+    },
+  });
+  const failTagging = (t) => {
+    const send = t.plugin.acm.send;
+    t.plugin.acm.send = async (cmd) => {
+      if (cmd.constructor.name === "AddTagsToCertificateCommand") {
+        throw new Error("TagBoom");
+      }
+      return send(cmd);
+    };
+  };
+
+  for (const waitForValidation of [true, false]) {
+    it(`fresh request, waitForValidation ${waitForValidation}: tags, then the fail-fast error`, async () => {
+      const t = await ready([], { requestOk: true, waitStub: true, describe: onlyExternal, config: { tags: { team: "x" }, waitForValidation } });
+      await assert.rejects(t.plugin.createCertificate(), /cover none of the domains/);
+      const order = t.names();
+      assert.ok(order.includes("AddTagsToCertificateCommand"), "tagged");
+      assert.ok(!order.includes("wait"));
+    });
+  }
+
+  it("re-run on a pending certificate in the same state: tagged, then fails fast", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, describe: onlyExternal, config: { tags: { team: "x" } } });
+    await assert.rejects(t.plugin.createCertificate(), /cover none of the domains/);
+    assert.equal(t.calls.find((c) => c.name === "AddTagsToCertificateCommand").input.CertificateArn, arn(1));
+  });
+
+  it("a tagging failure is the error reported; the fail-fast is not reached", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: onlyExternal, config: { tags: { team: "x" } } });
+    failTagging(t);
+    await assert.rejects(t.plugin.createCertificate(), (e) => {
+      assert.match(e.message, /TagBoom/);
+      return true;
+    });
+    assert.ok(t.logs.some((l) => l.startsWith("could not tag the certificate")));
+  });
+
+  it("when tagging fails the zone problem is still logged before the tag error is rethrown", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: onlyExternal, config: { tags: { team: "x" } } });
+    failTagging(t);
+    await assert.rejects(t.plugin.createCertificate(), /TagBoom/);
+    const zone = t.logs.findIndex((l) => l.includes("cover none of the domains") && l.includes("extra.other.org") && l.includes("example.com"));
+    const tag = t.logs.findIndex((l) => l.startsWith("could not tag the certificate"));
+    assert.ok(zone !== -1, "zone message logged");
+    assert.ok(zone < tag, "zone message comes before the tag failure line");
+    assert.ok(!t.names().includes("wait"));
+  });
+
+  it("a tagging failure with a covered domain does not log the no-zone message", async () => {
+    const t = await ready([], {
+      requestOk: true,
+      waitStub: true,
+      config: { tags: { team: "x" } },
+    });
+    failTagging(t);
+    await assert.rejects(t.plugin.createCertificate(), /TagBoom/);
+    assert.ok(!t.logs.some((l) => l.includes("cover none")));
+  });
+
+  it("the unmatched-domain warning is printed before tagging", async () => {
+    const t = await ready([], {
+      requestOk: true,
+      waitStub: true,
+      config: { tags: { team: "x" } },
+      describe: (cmd) => ({
+        Certificate: {
+          CertificateArn: cmd.input.CertificateArn,
+          Status: "PENDING_VALIDATION",
+          DomainValidationOptions: [
+            { DomainName: DOMAIN, ResourceRecord: record, ValidationStatus: "PENDING_VALIDATION" },
+            { DomainName: "extra.other.org", ResourceRecord: { ...record, Name: "_e.extra.other.org." }, ValidationStatus: "PENDING_VALIDATION" },
+          ],
+        },
+      }),
+    });
+    failTagging(t);
+    await assert.rejects(t.plugin.createCertificate(), /TagBoom/);
+    const warn = t.logs.findIndex((l) => l.includes("no configured hosted zone covers extra.other.org"));
+    const tag = t.logs.findIndex((l) => l.startsWith("could not tag the certificate"));
+    assert.ok(warn !== -1 && warn < tag);
+  });
+
+  it("without tags configured the fail-fast makes no tag call", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: onlyExternal });
+    await assert.rejects(t.plugin.createCertificate(), /cover none of the domains/);
+    assert.ok(!t.names().includes("AddTagsToCertificateCommand"));
+    assert.ok(!t.names().includes("ListTagsForCertificateCommand"));
+  });
+
+  it("the error says to add the records outside the plugin and re-run once ACM shows them validated", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: onlyExternal });
+    await assert.rejects(t.plugin.createCertificate(), (e) => {
+      assert.ok(
+        e.message.includes("add the validation records outside this plugin; once ACM shows those domains validated, run create-cert again.")
+      );
+      assert.ok(!e.message.includes("add the records outside"));
+      return true;
+    });
+  });
+});

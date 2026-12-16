@@ -558,24 +558,30 @@ class CreateCertificatePlugin {
       const needing = (certificate.Certificate.DomainValidationOptions || [])
         .filter((option) => option.ValidationStatus !== "SUCCESS")
         .map((option) => option.DomainName);
-      if (
+      const noZoneCovers =
         result.created === 0 &&
         result.existing === 0 &&
         needing.length > 0 &&
-        needing.every((domain) => result.unmatched.includes(domain))
-      ) {
-        failure = undefined;
-        throw new Error(
-          `serverless-certificate-creator: the configured hosted zone(s) (${result.zones.join(", ")}) cover none of the domains that still need validation (${needing.join(", ")}) for certificate ${arn}, so no validation record can be created. Check hostedZoneNames or hostedZoneIds, or add the records outside this plugin and run create-cert again.`
-        );
-      }
-      if (result.unmatched.length > 0) {
+        needing.every((domain) => result.unmatched.includes(domain));
+      const noZoneMessage = `serverless-certificate-creator: the configured hosted zone(s) (${result.zones.join(", ")}) cover none of the domains that still need validation (${needing.join(", ")}) for certificate ${arn}, so no validation record can be created. Check hostedZoneNames or hostedZoneIds, or add the validation records outside this plugin; once ACM shows those domains validated, run create-cert again.`;
+      if (!noZoneCovers && result.unmatched.length > 0) {
         this.warn(
           `serverless-certificate-creator: no configured hosted zone covers ${result.unmatched.join(", ")}; the validation record for ${result.unmatched.length > 1 ? "them" : "it"} must be added outside this plugin, or certificate ${arn} will not validate`
         );
       }
       failure = "could not tag the certificate";
-      await this.tagCertificate(arn);
+      try {
+        await this.tagCertificate(arn);
+      } catch (error) {
+        if (noZoneCovers) {
+          this.warn(noZoneMessage);
+        }
+        throw error;
+      }
+      if (noZoneCovers) {
+        failure = undefined;
+        throw new Error(noZoneMessage);
+      }
       if (!this.waitForValidation) {
         this.serverless.cli.log(
           `certificate ${arn} is ${certificate.Certificate.Status}; waitForValidation is false, not waiting for validation`
