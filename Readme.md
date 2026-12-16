@@ -116,6 +116,13 @@ Certificates are also automatically created during `serverless deploy` and clean
 | `certInfoFileName` | No | `cert-info.yml` | Filename(s) for certificate info output |
 | `rewriteRecords` | No | `false` | Use UPSERT instead of CREATE for DNS validation records |
 | `enabled` | No | `true` | Enable/disable the plugin for a given stage |
+| `failOnMultiple` | No | `false` | Throw instead of picking one when two or more `ISSUED` certificates match `certificateName` |
+
+## Certificate selection
+
+Only certificates with status `ISSUED` are used by the `certificate` variable resolvers, the deploy summary, `create-cert` and `remove-cert`. When several `ISSUED` certificates match the same domain (for example during a reissue), the one with the latest `NotAfter` is used (a reissue can keep the old expiry, so ties go to the latest `NotBefore`, then the latest of `IssuedAt`, `ImportedAt` and `CreatedAt`) and a warning lists every matching ARN and the chosen one. Set `failOnMultiple: true` to throw instead.
+
+`create-cert` and `remove-cert` also see a certificate still in `PENDING_VALIDATION` when no `ISSUED` one exists, so a request in flight is not duplicated. Expired and failed certificates are ignored.
 
 # Combine with serverless-domain-manager
 

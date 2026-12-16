@@ -147,6 +147,7 @@ class CreateCertificatePlugin {
         this.subjectAlternativeNames =
           customCertificate.subjectAlternativeNames || [];
         this.tags = customCertificate.tags || {};
+        this.failOnMultiple = customCertificate.failOnMultiple === true;
       }
       this.initialized = true;
     }
@@ -269,16 +270,57 @@ class CreateCertificatePlugin {
     });
   }
 
-  getExistingCertificate() {
-    return this.listCertificates().then((data) => {
-      let existingCerts = data.filter(
-        (cert) => cert.DomainName === this.domain
+  async findCertificates(domain) {
+    const data = await this.listCertificates();
+    return data.filter((cert) => cert.DomainName === domain);
+  }
+
+  selectIssuedCertificate(matches, domain) {
+    const time = (d) => (d ? new Date(d).getTime() : 0);
+    const added = (c) => Math.max(time(c.IssuedAt), time(c.ImportedAt), time(c.CreatedAt));
+    const issued = matches
+      .filter((cert) => cert.Status === "ISSUED")
+      .sort(
+        (a, b) =>
+          time(b.NotAfter) - time(a.NotAfter) ||
+          time(b.NotBefore) - time(a.NotBefore) ||
+          added(b) - added(a)
       );
-      if (existingCerts.length > 0) {
-        return existingCerts[0];
+    if (issued.length > 1) {
+      const arns = issued.map((cert) => cert.CertificateArn);
+      if (this.failOnMultiple) {
+        throw new Error(
+          `serverless-certificate-creator: ${issued.length} ISSUED certificates match ${domain} and failOnMultiple is set: ${arns.join(", ")}`
+        );
       }
-      return undefined;
-    });
+      this.serverless.cli.log(
+        `serverless-certificate-creator: WARNING ${issued.length} ISSUED certificates match ${domain}: ${arns.join(", ")}. Using the latest expiring, then newest: ${arns[0]}`
+      );
+    }
+    return issued[0];
+  }
+
+  async getExistingCertificate(domain = this.domain) {
+    const matches = await this.findCertificates(domain);
+    return this.selectIssuedCertificate(matches, domain);
+  }
+
+  /**
+   * Like getExistingCertificate, but falls back to a certificate that is still
+   * PENDING_VALIDATION so create-cert and remove-cert never ignore a request in flight.
+   */
+  async getExistingOrPendingCertificate(domain = this.domain) {
+    const matches = await this.findCertificates(domain);
+    return (
+      this.selectIssuedCertificate(matches, domain) ||
+      matches
+        .filter((cert) => cert.Status === "PENDING_VALIDATION")
+        .sort(
+          (a, b) =>
+            (b.CreatedAt ? new Date(b.CreatedAt).getTime() : 0) -
+            (a.CreatedAt ? new Date(a.CreatedAt).getTime() : 0)
+        )[0]
+    );
   }
 
   writeCertificateInfoToFile(certificateArn) {
@@ -312,7 +354,7 @@ class CreateCertificatePlugin {
     this.serverless.cli.log(
       `Trying to create certificate for ${this.domain} in ${this.region} ...`
     );
-    return this.getExistingCertificate()
+    return this.getExistingOrPendingCertificate()
       .then((existingCert) => {
         if (existingCert) {
           this.serverless.cli.log(
@@ -398,7 +440,7 @@ class CreateCertificatePlugin {
     this.serverless.cli.log(
       `Trying to delete certificate for ${this.domain} in ${this.region} ...`
     );
-    return this.getExistingCertificate()
+    return this.getExistingOrPendingCertificate()
       .then((existingCert) => {
         if (!existingCert) {
           this.serverless.cli.log(
@@ -716,11 +758,8 @@ class CreateCertificatePlugin {
       return Promise.resolve("");
     }
 
-    return this.listCertificates()
-      .then((certificates) => {
-        let cert = certificates.filter(
-          ({ DomainName }) => DomainName == domainName
-        )[0];
+    return this.getExistingCertificate(domainName)
+      .then((cert) => {
         if (cert && cert[property]) {
           return {
             value: cert[property],
@@ -769,11 +808,8 @@ class CreateCertificatePlugin {
       [s, domainName, property] = src.split(":");
     }
 
-    return this.listCertificates()
-      .then((certificates) => {
-        let cert = certificates.filter(
-          ({ DomainName }) => DomainName == domainName
-        )[0];
+    return this.getExistingCertificate(domainName)
+      .then((cert) => {
         if (cert && cert[property]) {
           return cert[property];
         } else {
