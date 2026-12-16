@@ -452,59 +452,50 @@ class CreateCertificatePlugin {
     this.serverless.cli.log(
       `Trying to create certificate for ${this.domain} in ${this.region} ...`
     );
-    return this.getExistingOrPendingCertificate(this.domain)
-      .then((existingCert) => {
-        if (existingCert && existingCert.Status === "PENDING_VALIDATION") {
-          this.serverless.cli.log(
-            `Certificate for ${this.domain} in ${this.region} is still pending validation with arn "${existingCert.CertificateArn}". Re-running the DNS validation step ...`
-          );
-          return this.validateRequestedCertificate(existingCert.CertificateArn);
-        }
-        if (existingCert) {
-          this.serverless.cli.log(
-            `Certificate for ${this.domain} in ${this.region} already exists with arn "${existingCert.CertificateArn}". Skipping certificate creation ...`
-          );
-          this.writeCertificateInfoToFile(existingCert.CertificateArn);
-          return this.tagCertificate(existingCert.CertificateArn);
-        }
+    let existingCert;
+    try {
+      existingCert = await this.getExistingOrPendingCertificate(this.domain);
+    } catch (error) {
+      this.serverless.cli.log("could not get certs", error);
+      console.log("problem", error);
+      throw error;
+    }
+    if (existingCert && existingCert.Status === "PENDING_VALIDATION") {
+      this.serverless.cli.log(
+        `Certificate for ${this.domain} in ${this.region} is still pending validation with arn "${existingCert.CertificateArn}". Re-running the DNS validation step ...`
+      );
+      return this.validateRequestedCertificate(existingCert.CertificateArn);
+    }
+    if (existingCert) {
+      this.serverless.cli.log(
+        `Certificate for ${this.domain} in ${this.region} already exists with arn "${existingCert.CertificateArn}". Skipping certificate creation ...`
+      );
+      this.writeCertificateInfoToFile(existingCert.CertificateArn);
+      return this.tagCertificate(existingCert.CertificateArn);
+    }
 
-        let params = {
-          DomainName: this.domain,
-          ValidationMethod: "DNS",
-          IdempotencyToken: this.idempotencyToken,
-          KeyAlgorithm: this.keyAlgorithm,
-        };
+    let params = {
+      DomainName: this.domain,
+      ValidationMethod: "DNS",
+      IdempotencyToken: this.idempotencyToken,
+      KeyAlgorithm: this.keyAlgorithm,
+    };
 
-        if (
-          this.subjectAlternativeNames &&
-          this.subjectAlternativeNames.length
-        ) {
-          params.SubjectAlternativeNames = this.subjectAlternativeNames;
-        }
+    if (this.subjectAlternativeNames && this.subjectAlternativeNames.length) {
+      params.SubjectAlternativeNames = this.subjectAlternativeNames;
+    }
 
-        return this.acm
-          .send(new RequestCertificateCommand(params))
-          .then((requestCertificateResponse) => {
-            this.serverless.cli.log(
-              `requested cert: ${requestCertificateResponse.CertificateArn}`
-            );
-            return this.delay(10000).then(() =>
-              this.validateRequestedCertificate(
-                requestCertificateResponse.CertificateArn
-              )
-            );
-          })
-          .catch((error) => {
-            this.serverless.cli.log("could not request cert", error);
-            console.log("problem", error);
-            throw error;
-          });
-      })
-      .catch((error) => {
-        this.serverless.cli.log("could not get certs", error);
-        console.log("problem", error);
-        throw error;
-      });
+    let requested;
+    try {
+      requested = await this.acm.send(new RequestCertificateCommand(params));
+    } catch (error) {
+      this.serverless.cli.log("could not request cert", error);
+      console.log("problem", error);
+      throw error;
+    }
+    this.serverless.cli.log(`requested cert: ${requested.CertificateArn}`);
+    await this.delay(10000);
+    return this.validateRequestedCertificate(requested.CertificateArn);
   }
 
   async describeWithValidationRecords(certificateArn) {
@@ -556,34 +547,39 @@ class CreateCertificatePlugin {
     }
   }
 
-  validateRequestedCertificate(certificateArn) {
-    return this.describeWithValidationRecords(certificateArn)
-      .then(async (certificate) => {
-        const arn = certificate.Certificate.CertificateArn;
-        this.serverless.cli.log(
-          `got cert info: ${arn} - ${certificate.Certificate.Status}`
+  async validateRequestedCertificate(certificateArn) {
+    let failure = "could not get cert info";
+    try {
+      const certificate = await this.describeWithValidationRecords(certificateArn);
+      const arn = certificate.Certificate.CertificateArn;
+      this.serverless.cli.log(
+        `got cert info: ${arn} - ${certificate.Certificate.Status}`
+      );
+      failure = "could not create the dns validation record(s)";
+      const result = await this.createRecordSetForDnsValidation(certificate);
+      if (result.unmatched.length > 0) {
+        this.warn(
+          `serverless-certificate-creator: no configured hosted zone covers ${result.unmatched.join(", ")}; the validation record for ${result.unmatched.length > 1 ? "them" : "it"} must be added outside this plugin, or certificate ${arn} will not validate`
         );
-        const result = await this.createRecordSetForDnsValidation(certificate);
-        await this.tagCertificate(arn);
-        if (result.unmatched.length > 0) {
-          throw new Error(
-            `serverless-certificate-creator: no configured hosted zone covers ${result.unmatched.join(", ")}, so certificate ${arn} cannot validate. Records for the other domains were created; add the hosted zone to the config and run create-cert again.`
-          );
-        }
-        if (!this.waitForValidation) {
-          this.serverless.cli.log(
-            `certificate ${arn} is ${certificate.Certificate.Status}; waitForValidation is false, not waiting for validation`
-          );
-          this.writeCertificateInfoToFile(arn);
-          return;
-        }
-        return this.waitUntilCertificateIsValidated(arn);
-      })
-      .catch((error) => {
-        this.serverless.cli.log("could not get cert info", error);
-        console.log("problem", error);
-        throw error;
-      });
+      }
+      failure = "could not tag the certificate";
+      await this.tagCertificate(arn);
+      if (!this.waitForValidation) {
+        this.serverless.cli.log(
+          `certificate ${arn} is ${certificate.Certificate.Status}; waitForValidation is false, not waiting for validation`
+        );
+        this.writeCertificateInfoToFile(arn);
+        return;
+      }
+      failure = undefined;
+      return await this.waitUntilCertificateIsValidated(arn);
+    } catch (error) {
+      if (failure) {
+        this.serverless.cli.log(failure, error);
+      }
+      console.log("problem", error);
+      throw error;
+    }
   }
 
   /**
@@ -767,7 +763,8 @@ class CreateCertificatePlugin {
       ).filter(({ ResourceRecord }) => ResourceRecord);
       const unmatched = options
         .filter(
-          ({ DomainName }) =>
+          ({ DomainName, ValidationStatus }) =>
+            ValidationStatus !== "SUCCESS" &&
             !hostedZoneIds.some(({ Name }) => this.inHostedZone(DomainName, Name))
         )
         .map(({ DomainName }) => DomainName);

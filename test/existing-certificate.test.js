@@ -692,20 +692,52 @@ describe("pending repair (L1, L3)", () => {
     await assert.rejects(t.plugin.createCertificate(), /timed out/);
   });
 
-  it("an unmatched domain on a re-run fails with the domain named and does not wait", async () => {
-    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, records: present, describe: withExtraDomain });
-    await assert.rejects(t.plugin.createCertificate(), (e) => {
-      assert.ok(e.message.includes("extra.other.org") && e.message.includes(arn(1)));
-      return true;
-    });
-    assert.ok(!t.names().includes("wait"));
+  const warned = (t) => t.logs.filter((l) => l.includes("no configured hosted zone covers extra.other.org"));
+  const stillPending = (cmd) => withExtraDomain(cmd);
+  const externalSuccess = (cmd) => {
+    const d = withExtraDomain(cmd);
+    d.Certificate.DomainValidationOptions[1].ValidationStatus = "SUCCESS";
+    return d;
+  };
+
+  it("a SAN whose zone is elsewhere and already SUCCESS is left alone: no warning, waits, passes (re-run)", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, records: present, describe: externalSuccess });
+    await t.plugin.createCertificate();
+    assert.equal(warned(t).length, 0);
+    assert.ok(t.names().includes("wait"));
   });
 
-  it("unmatched domain on a fresh request: creates the records it can, then fails fast", async () => {
-    const t = await ready([], { requestOk: true, waitStub: true, describe: withExtraDomain });
-    await assert.rejects(t.plugin.createCertificate(), /extra\.other\.org/);
-    const change = t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand");
-    assert.equal(change.input.ChangeBatch.Changes[0].ResourceRecordSet.Name, record.Name);
+  it("a SAN whose zone is elsewhere and already SUCCESS is left alone (fresh request)", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: externalSuccess });
+    await t.plugin.createCertificate();
+    assert.equal(warned(t).length, 0);
+    assert.ok(t.names().includes("ChangeResourceRecordSetsCommand"));
+    assert.ok(t.names().includes("wait"));
+  });
+
+  it("an unmatched SAN still PENDING warns and lets the waiter decide: success when it validates", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, records: present, describe: stillPending });
+    await t.plugin.createCertificate();
+    assert.equal(warned(t).length, 1);
+    assert.match(warned(t)[0], /added outside this plugin/);
+    assert.ok(warned(t)[0].includes(arn(1)));
+    assert.ok(t.names().includes("wait"));
+  });
+
+  it("an unmatched SAN still PENDING: a waiter timeout is the failure (fresh request)", async () => {
+    const t = await ready([], { requestOk: true, describe: stillPending });
+    t.plugin.validationWaiter = async () => {
+      throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+    };
+    await assert.rejects(t.plugin.createCertificate(), /timed out/);
+    assert.equal(warned(t).length, 1);
+    assert.equal(t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand").input.ChangeBatch.Changes[0].ResourceRecordSet.Name, record.Name);
+  });
+
+  it("waitForValidation false with an unmatched SAN: warns and returns", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: stillPending, config: { waitForValidation: false } });
+    await t.plugin.createCertificate();
+    assert.equal(warned(t).length, 1);
     assert.ok(!t.names().includes("wait"));
   });
 
@@ -905,5 +937,69 @@ describe("waitForValidation option", () => {
   it("rejects an ambiguous value", async () => {
     const t = build([], { config: { waitForValidation: "no" } });
     await assert.rejects(t.plugin.initializeVariables(), /waitForValidation must be true or false, got 'no'/);
+  });
+});
+
+describe("log prefix names the step that failed", () => {
+  const failing = (t, name, error) => {
+    const send = t.plugin.acm.send;
+    t.plugin.acm.send = async (cmd) => {
+      if (cmd.constructor.name === name) {
+        throw new Error(error);
+      }
+      return send(cmd);
+    };
+  };
+
+  it("request failure: only 'could not request cert'", async () => {
+    const t = await ready([]);
+    await assert.rejects(t.plugin.createCertificate(), /REQUEST_CERTIFICATE_CALLED/);
+    assert.ok(t.logs.some((l) => l.startsWith("could not request cert")));
+    assert.ok(!t.logs.some((l) => l.startsWith("could not get cert info") || l.startsWith("could not get certs")));
+  });
+
+  it("describe failure: 'could not get cert info'", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    failing(t, "DescribeCertificateCommand", "DescribeBoom");
+    await assert.rejects(t.plugin.createCertificate(), /DescribeBoom/);
+    assert.ok(t.logs.some((l) => l.startsWith("could not get cert info")));
+  });
+
+  it("record creation failure: 'could not create the dns validation record(s)'", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true });
+    const send = t.plugin.route53.send;
+    t.plugin.route53.send = async (cmd) => {
+      if (cmd.constructor.name === "ChangeResourceRecordSetsCommand") {
+        throw new Error("ChangeBoom");
+      }
+      return send(cmd);
+    };
+    await assert.rejects(t.plugin.createCertificate(), /ChangeBoom/);
+    assert.ok(t.logs.some((l) => l.startsWith("could not create the dns validation record(s)")));
+    assert.ok(!t.logs.some((l) => l.startsWith("could not get cert info")));
+  });
+
+  it("tagging failure: 'could not tag the certificate'", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, config: { tags: { team: "x" } } });
+    failing(t, "AddTagsToCertificateCommand", "TagBoom");
+    await assert.rejects(t.plugin.createCertificate(), /TagBoom/);
+    assert.ok(t.logs.some((l) => l.startsWith("could not tag the certificate")));
+  });
+
+  it("validation failure keeps the waiter's own message and no extra prefix", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    t.plugin.validationWaiter = async () => {
+      throw new Error("WaitBoom");
+    };
+    await assert.rejects(t.plugin.createCertificate(), /WaitBoom/);
+    assert.ok(t.logs.some((l) => l.startsWith("certificate validation failed")));
+    assert.ok(!t.logs.some((l) => l.startsWith("could not get cert info")));
+  });
+
+  it("listing failure: 'could not get certs'", async () => {
+    const t = await ready([]);
+    failing(t, "ListCertificatesCommand", "ListBoom");
+    await assert.rejects(t.plugin.createCertificate(), /ListBoom/);
+    assert.ok(t.logs.some((l) => l.startsWith("could not get certs")));
   });
 });
