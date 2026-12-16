@@ -1003,3 +1003,128 @@ describe("log prefix names the step that failed", () => {
     assert.ok(t.logs.some((l) => l.startsWith("could not get certs")));
   });
 });
+
+describe("no configured zone covers any domain that needs validation (L-1)", () => {
+  const onlyExternal = (status = "PENDING_VALIDATION") => (cmd) => ({
+    Certificate: {
+      CertificateArn: cmd.input.CertificateArn,
+      Status: "PENDING_VALIDATION",
+      DomainValidationOptions: [
+        { DomainName: "extra.other.org", ResourceRecord: { ...record, Name: "_e.extra.other.org." }, ValidationStatus: status },
+      ],
+    },
+  });
+  const coveredAndExternal = (cmd) => ({
+    Certificate: {
+      CertificateArn: cmd.input.CertificateArn,
+      Status: "PENDING_VALIDATION",
+      DomainValidationOptions: [
+        { DomainName: DOMAIN, ResourceRecord: record, ValidationStatus: "PENDING_VALIDATION" },
+        { DomainName: "extra.other.org", ResourceRecord: { ...record, Name: "_e.extra.other.org." }, ValidationStatus: "PENDING_VALIDATION" },
+      ],
+    },
+  });
+  const setups = {
+    "fresh request": { list: [], requestOk: true },
+    "re-run": { list: [cert(1, "PENDING_VALIDATION")] },
+  };
+
+  for (const [name, setup] of Object.entries(setups)) {
+    for (const waitForValidation of [true, false]) {
+      it(`${name}, waitForValidation ${waitForValidation}: fails at once naming the domains and the zones, no waiter call`, async () => {
+        const t = await ready(setup.list, {
+          requestOk: setup.requestOk,
+          waitStub: true,
+          describe: onlyExternal(),
+          config: { waitForValidation },
+        });
+        await assert.rejects(t.plugin.createCertificate(), (e) => {
+          assert.ok(e.message.includes("extra.other.org"), "domain");
+          assert.ok(e.message.includes("example.com"), "zone");
+          assert.match(e.message, /hostedZoneNames or hostedZoneIds/);
+          return true;
+        });
+        assert.ok(!t.names().includes("wait"));
+        assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+      });
+    }
+  }
+
+  it("all domains already SUCCESS with no configured zone: passes and waits (nothing to do)", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, describe: onlyExternal("SUCCESS") });
+    await t.plugin.createCertificate();
+    assert.ok(t.names().includes("wait"));
+    assert.ok(!t.logs.some((l) => l.includes("no configured hosted zone")));
+  });
+
+  it("all domains already SUCCESS with no configured zone and waitForValidation false: passes", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, describe: onlyExternal("SUCCESS"), config: { waitForValidation: false } });
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("wait"));
+  });
+
+  it("one domain covered and one not: still the warning and the waiter (unchanged)", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: coveredAndExternal });
+    await t.plugin.createCertificate();
+    assert.ok(t.logs.some((l) => l.includes("no configured hosted zone covers extra.other.org")));
+    assert.ok(t.names().includes("wait"));
+  });
+
+  it("a covered domain whose record already exists counts as covered", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], {
+      waitStub: true,
+      describe: coveredAndExternal,
+      records: [{ Name: record.Name, Type: "CNAME", ResourceRecords: [{ Value: record.Value }] }],
+    });
+    await t.plugin.createCertificate();
+    assert.ok(t.names().includes("wait"));
+  });
+
+  it("an existing ISSUED certificate is not described or checked for zones", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })], { waitStub: true });
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("DescribeCertificateCommand"));
+  });
+});
+
+describe("one log line per failure (tagging and records)", () => {
+  it("a tagging failure on the repair path logs one line", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, config: { tags: { team: "x" } } });
+    const send = t.plugin.acm.send;
+    t.plugin.acm.send = async (cmd) => {
+      if (cmd.constructor.name === "AddTagsToCertificateCommand") {
+        throw new Error("TagBoom");
+      }
+      return send(cmd);
+    };
+    await assert.rejects(t.plugin.createCertificate(), /TagBoom/);
+    assert.equal(t.logs.filter((l) => /tag/i.test(l) && !l.startsWith("tagging certificate")).length, 1);
+    assert.ok(!t.logs.some((l) => l.startsWith("tagging certificate failed")));
+  });
+
+  it("a tagging failure on an existing ISSUED certificate is also labelled", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })], { config: { tags: { team: "x" } } });
+    const send = t.plugin.acm.send;
+    t.plugin.acm.send = async (cmd) => {
+      if (cmd.constructor.name === "AddTagsToCertificateCommand") {
+        throw new Error("TagBoom");
+      }
+      return send(cmd);
+    };
+    await assert.rejects(t.plugin.createCertificate(), /TagBoom/);
+    assert.equal(t.logs.filter((l) => l.startsWith("could not tag the certificate")).length, 1);
+  });
+
+  it("a record creation failure logs one line", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true });
+    const send = t.plugin.route53.send;
+    t.plugin.route53.send = async (cmd) => {
+      if (cmd.constructor.name === "ChangeResourceRecordSetsCommand") {
+        throw new Error("ChangeBoom");
+      }
+      return send(cmd);
+    };
+    await assert.rejects(t.plugin.createCertificate(), /ChangeBoom/);
+    assert.equal(t.logs.filter((l) => /record/.test(l) && /could not/.test(l)).length, 1);
+  });
+});

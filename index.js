@@ -293,13 +293,7 @@ class CreateCertificatePlugin {
         };
 
         this.serverless.cli.log(`tagging certificate`);
-        return this.acm
-          .send(new AddTagsToCertificateCommand(tagRequest))
-          .catch((error) => {
-            this.serverless.cli.log("tagging certificate failed", error);
-            console.log("problem", error);
-            throw error;
-          });
+        return this.acm.send(new AddTagsToCertificateCommand(tagRequest));
       } else {
         return Promise.resolve();
       }
@@ -471,7 +465,11 @@ class CreateCertificatePlugin {
         `Certificate for ${this.domain} in ${this.region} already exists with arn "${existingCert.CertificateArn}". Skipping certificate creation ...`
       );
       this.writeCertificateInfoToFile(existingCert.CertificateArn);
-      return this.tagCertificate(existingCert.CertificateArn);
+      return this.tagCertificate(existingCert.CertificateArn).catch((error) => {
+        this.serverless.cli.log("could not tag the certificate", error);
+        console.log("problem", error);
+        throw error;
+      });
     }
 
     let params = {
@@ -557,6 +555,20 @@ class CreateCertificatePlugin {
       );
       failure = "could not create the dns validation record(s)";
       const result = await this.createRecordSetForDnsValidation(certificate);
+      const needing = (certificate.Certificate.DomainValidationOptions || [])
+        .filter((option) => option.ValidationStatus !== "SUCCESS")
+        .map((option) => option.DomainName);
+      if (
+        result.created === 0 &&
+        result.existing === 0 &&
+        needing.length > 0 &&
+        needing.every((domain) => result.unmatched.includes(domain))
+      ) {
+        failure = undefined;
+        throw new Error(
+          `serverless-certificate-creator: the configured hosted zone(s) (${result.zones.join(", ")}) cover none of the domains that still need validation (${needing.join(", ")}) for certificate ${arn}, so no validation record can be created. Check hostedZoneNames or hostedZoneIds, or add the records outside this plugin and run create-cert again.`
+        );
+      }
       if (result.unmatched.length > 0) {
         this.warn(
           `serverless-certificate-creator: no configured hosted zone covers ${result.unmatched.join(", ")}; the validation record for ${result.unmatched.length > 1 ? "them" : "it"} must be added outside this plugin, or certificate ${arn} will not validate`
@@ -819,20 +831,13 @@ class CreateCertificatePlugin {
                 "dns validation record(s) created - certificate is ready for use after validation has gone through"
               );
               return { created: changes.length, existing };
-            })
-            .catch((error) => {
-              this.serverless.cli.log(
-                "could not create record set for dns validation",
-                error
-              );
-              console.log("problem", error);
-              throw error;
             });
         })
       ).then((results) => ({
         created: results.reduce((n, r) => n + (r?.created || 0), 0),
         existing: results.reduce((n, r) => n + (r?.existing || 0), 0),
         unmatched,
+        zones: hostedZoneIds.map(({ Name }) => Name),
       }));
     });
   }
