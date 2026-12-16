@@ -1,6 +1,6 @@
 {
   "name": "serverless-certificate-creator-v3",
-  "version": "2.4.3",
+  "version": "2.4.4",
   "description": "creates a certificate that can be used for custom domains for your api gateway",
   "main": "index.js",
   "engines": {
