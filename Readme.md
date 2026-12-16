@@ -117,6 +117,7 @@ Certificates are also automatically created during `serverless deploy` and clean
 | `rewriteRecords` | No | `false` | Use UPSERT instead of CREATE for DNS validation records |
 | `enabled` | No | `true` | Enable/disable the plugin for a given stage |
 | `failOnMultiple` | No | `false` | `true` or `"true"` makes every lookup (the `certificate` resolvers, `create-cert`) throw instead of picking one when two or more `ISSUED` certificates match the domain. The deploy summary only prints a warning. Any value other than `true`/`false` is an error |
+| `waitForValidation` | No | `true` | When `false`, `create-cert` returns right after the DNS validation record is created (and the certificate tagged) instead of waiting up to 15 minutes for validation. The certificate is then still `PENDING_VALIDATION`, so a later step that needs it (the `certificate` resolvers, a deploy) can fail or resolve to null until ACM has validated it |
 
 ## Certificate selection
 
@@ -126,7 +127,11 @@ Because the newest wins, an Amazon-issued certificate that auto-renewed after yo
 
 ## create-cert
 
-`create-cert` uses the same rule. If a certificate is still `PENDING_VALIDATION` it is not requested again: the DNS validation step runs again for it (it is safe to repeat), so a run that failed after the request can be repaired by running `create-cert` again. When only an `EXPIRED`, `FAILED` or other dead certificate exists, a new one is requested.
+`create-cert` uses the same rule. A fresh request waits up to 15 minutes for validation (unless `waitForValidation` is `false`), after first waiting up to 2 minutes for ACM to publish the DNS validation record (it fails with the domain name if ACM never does).
+
+If a certificate is still `PENDING_VALIDATION` it is not requested again: the DNS validation step runs again for it (it is safe to repeat), so a run that failed after the request can be repaired by running `create-cert` again. This repair run does not block a pipeline: when it creates no record (all records already exist, or no configured hosted zone covers a domain, or ACM is waiting on something else) it logs the certificate's state and what is missing, and returns without waiting. When it just created a record it waits at most 2 minutes and then returns even if validation has not finished. When only an `EXPIRED`, `FAILED` or other dead certificate exists, a new one is requested.
+
+Validation records are placed in the configured hosted zone whose name equals the domain or is a parent of it on a label boundary (`badexample.com` is not in `example.com`). Tags are only touched when `tags` is configured; with none configured, existing tags are left alone.
 
 Unless `rewriteRecords` is set, the plugin first looks up each validation record (one `ListResourceRecordSets` call per record) and leaves it alone when it already exists with the same name, type and value (ACM reuses it per domain). If that lookup is denied it warns and sends a plain `CREATE`. A record with the same name and a different value still makes `CREATE` fail unless `rewriteRecords` is set.
 
@@ -134,7 +139,7 @@ IAM permissions on the hosted zone: `route53:ListHostedZones`, `route53:ListReso
 
 ## remove-cert
 
-`remove-cert` removes only Amazon-issued certificates (`Type` `AMAZON_ISSUED`): an imported certificate is refused, naming its ARN, before anything is deleted. It refuses when more than one `ISSUED` or `PENDING_VALIDATION` certificate matches the domain, whatever `failOnMultiple` says, and lists the ARNs. With exactly one live match it removes that one and logs the dead ones it left in place; with no live match it removes a single dead certificate (`EXPIRED`, `FAILED` and so on) and refuses when there are several. It deletes the certificate first and the DNS validation records only after that succeeded; if the DNS step fails, the log lists the record names and values to remove by hand.
+`remove-cert` removes only Amazon-issued certificates (`Type` `AMAZON_ISSUED`, read from `DescribeCertificate` when the list does not carry it): an imported certificate is refused, naming its ARN, before anything is deleted. It refuses when more than one `ISSUED` or `PENDING_VALIDATION` certificate matches the domain, whatever `failOnMultiple` says, and lists the ARNs. With exactly one live match it removes that one and logs the dead ones it left in place; with no live match it removes a single dead certificate (`EXPIRED`, `FAILED` and so on) and refuses when there are several. It deletes the certificate first and the DNS validation records only after that succeeded; if the DNS step fails, the log lists the record names and values to remove by hand.
 
 # Combine with serverless-domain-manager
 
