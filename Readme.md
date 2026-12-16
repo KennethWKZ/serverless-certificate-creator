@@ -117,7 +117,7 @@ Certificates are also automatically created during `serverless deploy` and clean
 | `rewriteRecords` | No | `false` | Use UPSERT instead of CREATE for DNS validation records |
 | `enabled` | No | `true` | Enable/disable the plugin for a given stage |
 | `failOnMultiple` | No | `false` | `true` or `"true"` makes every lookup (the `certificate` resolvers, `create-cert`) throw instead of picking one when two or more `ISSUED` certificates match the domain. The deploy summary only prints a warning. Any value other than `true`/`false` is an error |
-| `waitForValidation` | No | `true` | When `false`, `create-cert` returns right after the DNS validation record is created (and the certificate tagged) instead of waiting up to 15 minutes for validation. The certificate is then still `PENDING_VALIDATION`, so a later step that needs it (the `certificate` resolvers, a deploy) can fail or resolve to null until ACM has validated it |
+| `waitForValidation` | No | `true` | When `false`, `create-cert` returns right after the DNS validation record is created (and the certificate tagged) instead of waiting up to 15 minutes for validation. The certificate is then still `PENDING_VALIDATION`, and with `writeCertInfoToFile` the cert info file gets that pending ARN. A later step that needs the certificate (the `certificate` resolvers, a deploy) can fail or resolve to null until ACM has validated it; the resolver warning names the pending ARN |
 
 ## Certificate selection
 
@@ -127,11 +127,11 @@ Because the newest wins, an Amazon-issued certificate that auto-renewed after yo
 
 ## create-cert
 
-`create-cert` uses the same rule. A fresh request waits up to 15 minutes for validation (unless `waitForValidation` is `false`), after first waiting up to 2 minutes for ACM to publish the DNS validation record (it fails with the domain name if ACM never does).
+`create-cert` uses the same rule. It first waits up to 2 minutes for ACM to publish the DNS validation record, then creates the records and waits up to 15 minutes for validation (unless `waitForValidation` is `false`). It fails at once, instead of waiting, when the certificate is no longer `PENDING_VALIDATION` (for example `FAILED`, with ACM's failure reason), when a domain uses a validation method other than DNS, or when no configured hosted zone covers one of the domains (records for the other domains are still created, so a run after you add the zone can repair it).
 
-If a certificate is still `PENDING_VALIDATION` it is not requested again: the DNS validation step runs again for it (it is safe to repeat), so a run that failed after the request can be repaired by running `create-cert` again. This repair run does not block a pipeline: when it creates no record (all records already exist, or no configured hosted zone covers a domain, or ACM is waiting on something else) it logs the certificate's state and what is missing, and returns without waiting. When it just created a record it waits at most 2 minutes and then returns even if validation has not finished. When only an `EXPIRED`, `FAILED` or other dead certificate exists, a new one is requested.
+If a certificate is still `PENDING_VALIDATION` it is not requested again: `create-cert` runs the same steps for it (creating a missing validation record is safe to repeat), so a run that was killed after the request is repaired by running `create-cert` again, and that run waits for validation like a fresh one, so the deploy after it finds an `ISSUED` certificate. When only an `EXPIRED`, `FAILED` or other dead certificate exists, a new one is requested.
 
-Validation records are placed in the configured hosted zone whose name equals the domain or is a parent of it on a label boundary (`badexample.com` is not in `example.com`). Tags are only touched when `tags` is configured; with none configured, existing tags are left alone.
+Validation records are placed in the configured hosted zone whose name equals the domain or is a parent of it on a label boundary (`badexample.com` is not in `example.com`). Tags are only touched when `tags` is configured. Since 2.4.5, removing `tags` from the config no longer clears the tags already on the certificate; with tags configured they still replace the existing ones.
 
 Unless `rewriteRecords` is set, the plugin first looks up each validation record (one `ListResourceRecordSets` call per record) and leaves it alone when it already exists with the same name, type and value (ACM reuses it per domain). If that lookup is denied it warns and sends a plain `CREATE`. A record with the same name and a different value still makes `CREATE` fail unless `rewriteRecords` is set.
 

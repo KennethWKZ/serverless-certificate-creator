@@ -655,51 +655,156 @@ describe("validation records not published yet (N1)", () => {
   });
 });
 
-describe("pending repair does not block (N2)", () => {
+describe("pending repair (L1, L3)", () => {
   const present = [{ Name: record.Name, Type: "CNAME", ResourceRecords: [{ Value: record.Value }] }];
-
-  it("nothing created: returns without waiting and logs what is missing", async () => {
-    const t = await ready([cert(1, "PENDING_VALIDATION")], {
-      waitStub: true,
-      records: present,
-      describe: (cmd) => ({
-        Certificate: {
-          CertificateArn: cmd.input.CertificateArn,
-          Status: "PENDING_VALIDATION",
-          DomainValidationOptions: [
-            { DomainName: DOMAIN, ResourceRecord: record, ValidationStatus: "PENDING_VALIDATION" },
-            { DomainName: "extra.other.org", ResourceRecord: { ...record, Name: "_e.extra.other.org." }, ValidationStatus: "PENDING_VALIDATION" },
-          ],
-        },
-      }),
-    });
-    await t.plugin.createCertificate();
-    assert.ok(!t.names().includes("wait"));
-    const log = t.logs.find((l) => l.includes("Not waiting for validation"));
-    assert.ok(log.includes("extra.other.org") && log.includes(arn(1)));
+  const withExtraDomain = (cmd) => ({
+    Certificate: {
+      CertificateArn: cmd.input.CertificateArn,
+      Status: "PENDING_VALIDATION",
+      DomainValidationOptions: [
+        { DomainName: DOMAIN, ResourceRecord: record, ValidationStatus: "PENDING_VALIDATION" },
+        { DomainName: "extra.other.org", ResourceRecord: { ...record, Name: "_e.extra.other.org." }, ValidationStatus: "PENDING_VALIDATION" },
+      ],
+    },
   });
 
-  it("record just created: waits only a short bounded time and tolerates the timeout", async () => {
+  it("killed-run re-run: records all in place, so it waits for validation like a fresh request", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, records: present });
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+    const wait = t.calls.find((c) => c.name === "wait");
+    assert.ok(wait, "waited");
+    assert.equal(wait.input.maxWaitTime, undefined);
+  });
+
+  it("record just created on a re-run: also waits the full time", async () => {
     const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true });
     await t.plugin.createCertificate();
-    const wait = t.calls.find((c) => c.name === "wait").input;
-    assert.equal(wait.maxWaitTime, 120);
-    assert.equal(wait.toleratePending, true);
+    assert.ok(t.names().includes("ChangeResourceRecordSetsCommand"));
+    assert.equal(t.calls.find((c) => c.name === "wait").input.maxWaitTime, undefined);
   });
 
-  it("a timeout in the bounded wait is logged, not thrown", async () => {
-    const t = await ready([]);
+  it("a waiter TimeoutError is not swallowed on the re-run path", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { records: present });
     t.plugin.validationWaiter = async () => {
       throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
     };
-    await t.plugin.waitUntilCertificateIsValidated(arn(1), { maxWaitTime: 120, toleratePending: true });
-    assert.ok(t.logs.some((l) => l.includes("not validated yet")));
+    await assert.rejects(t.plugin.createCertificate(), /timed out/);
   });
 
-  it("a fresh request keeps the full 900 s wait", async () => {
+  it("an unmatched domain on a re-run fails with the domain named and does not wait", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, records: present, describe: withExtraDomain });
+    await assert.rejects(t.plugin.createCertificate(), (e) => {
+      assert.ok(e.message.includes("extra.other.org") && e.message.includes(arn(1)));
+      return true;
+    });
+    assert.ok(!t.names().includes("wait"));
+  });
+
+  it("unmatched domain on a fresh request: creates the records it can, then fails fast", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: withExtraDomain });
+    await assert.rejects(t.plugin.createCertificate(), /extra\.other\.org/);
+    const change = t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand");
+    assert.equal(change.input.ChangeBatch.Changes[0].ResourceRecordSet.Name, record.Name);
+    assert.ok(!t.names().includes("wait"));
+  });
+
+  it("waitForValidation false still returns on a re-run when everything is in place", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { waitStub: true, records: present, config: { waitForValidation: false } });
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("wait"));
+  });
+
+  it("waitForValidation false writes the pending ARN to the cert info file", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, config: { waitForValidation: false } });
+    const written = [];
+    t.plugin.writeCertificateInfoToFile = (a) => written.push(a);
+    await t.plugin.createCertificate();
+    assert.deepEqual(written, [arn(99)]);
+  });
+
+  it("a fresh request keeps the full wait", async () => {
     const t = await ready([], { requestOk: true, waitStub: true });
     await t.plugin.createCertificate();
     assert.equal(t.calls.find((c) => c.name === "wait").input.maxWaitTime, undefined);
+  });
+});
+
+describe("polling stops on status and validation method (L2)", () => {
+  const failed = (cmd) => ({
+    Certificate: {
+      CertificateArn: cmd.input.CertificateArn,
+      Status: "FAILED",
+      FailureReason: "CAA_ERROR",
+      DomainValidationOptions: [{ DomainName: DOMAIN }],
+    },
+  });
+  const email = (cmd) => ({
+    Certificate: {
+      CertificateArn: cmd.input.CertificateArn,
+      Status: "PENDING_VALIDATION",
+      DomainValidationOptions: [{ DomainName: DOMAIN, ValidationMethod: "EMAIL" }],
+    },
+  });
+
+  it("a certificate that turns FAILED fails at once with the status and reason", async () => {
+    const t = await ready([], { requestOk: true, waitStub: true, describe: failed });
+    await assert.rejects(t.plugin.createCertificate(), /is FAILED \(CAA_ERROR\)/);
+    assert.equal(t.calls.filter((c) => c.name === "delay" && c.input === 5000).length, 0);
+  });
+
+  it("a certificate that turns FAILED after a few polls stops there", async () => {
+    let n = 0;
+    const t = await ready([], {
+      requestOk: true,
+      describe: (cmd) => (++n < 3 ? unpopulated(1)(cmd) : failed(cmd)),
+    });
+    await assert.rejects(t.plugin.createCertificate(), /FAILED/);
+    assert.equal(t.calls.filter((c) => c.name === "delay" && c.input === 5000).length, 2);
+  });
+
+  it("EMAIL validation fails at once and says so", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], { describe: email });
+    await assert.rejects(t.plugin.createCertificate(), /EMAIL validation for orbit\.example\.com; only DNS/);
+    assert.equal(t.calls.filter((c) => c.name === "delay").length, 0);
+    assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+
+  it("a certificate that became ISSUED while polling is returned without waiting", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], {
+      describe: (cmd) => ({ Certificate: { ...describeResult(1).Certificate, Status: "ISSUED" } }),
+    });
+    await t.plugin.createCertificate();
+    assert.equal(t.calls.filter((c) => c.name === "delay").length, 0);
+  });
+});
+
+describe("resolver warning for a pending certificate (L4)", () => {
+  it("names the pending ARN and waitForValidation when no ISSUED certificate matches", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    const r = await t.plugin.getCertificateProperty({ address: "CertificateArn", params: [DOMAIN] });
+    assert.deepEqual(r, { value: null });
+    const text = t.out.join("\n");
+    assert.ok(text.includes(arn(1)) && text.includes("PENDING_VALIDATION") && text.includes("waitForValidation: false"));
+    assert.ok(!text.includes("was not found"));
+  });
+
+  it("the old-style resolver says the same and returns an empty string", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    assert.equal(await t.plugin.getCertificatePropertyOld(`certificate:${DOMAIN}.CertificateArn`), "");
+    assert.ok(t.out.join("\n").includes(arn(1)));
+  });
+
+  it("keeps the plain warning when nothing matches at all", async () => {
+    const t = await ready([]);
+    await t.plugin.getCertificateProperty({ address: "CertificateArn", params: [DOMAIN] });
+    assert.ok(t.out.join("\n").includes("was not found"));
+  });
+
+  it("keeps the plain warning when the certificate exists but lacks the property", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })]);
+    await t.plugin.getCertificateProperty({ address: "NoSuchProperty", params: [DOMAIN] });
+    assert.ok(t.out.join("\n").includes("was not found"));
   });
 });
 
@@ -720,6 +825,16 @@ describe("smaller review items", () => {
       await assert.rejects(t.plugin.deleteCertificate(), /refusing to remove/);
       assert.ok(!t.names().includes("DeleteCertificateCommand"));
     }
+  });
+
+  it("remove-cert describes the certificate once when the summary has no Type", async () => {
+    const noType = { ...cert(1, "ISSUED", { NotBefore: "2026-01-01" }) };
+    delete noType.Type;
+    const t = await ready([noType], {
+      describe: () => ({ Certificate: { ...describeResult(1).Certificate, Type: "AMAZON_ISSUED" } }),
+    });
+    await t.plugin.deleteCertificate();
+    assert.equal(t.names().filter((n) => n === "DescribeCertificateCommand").length, 1);
   });
 
   it("tagCertificate does nothing when no tags are configured", async () => {

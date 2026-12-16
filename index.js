@@ -396,16 +396,16 @@ class CreateCertificatePlugin {
       );
     }
     const target = candidates[0];
+    let described;
     if (target) {
-      const type =
-        target.Type ||
-        (
-          await this.acm.send(
-            new DescribeCertificateCommand({
-              CertificateArn: target.CertificateArn,
-            })
-          )
-        ).Certificate?.Type;
+      if (!target.Type) {
+        described = await this.acm.send(
+          new DescribeCertificateCommand({
+            CertificateArn: target.CertificateArn,
+          })
+        );
+      }
+      const type = target.Type || described.Certificate?.Type;
       if (type !== "AMAZON_ISSUED") {
         throw new Error(
           `serverless-certificate-creator: refusing to remove ${target.CertificateArn}: its type is ${type || "unknown"}, only AMAZON_ISSUED certificates are removed. Delete it in ACM by hand.`
@@ -418,7 +418,7 @@ class CreateCertificatePlugin {
         `serverless-certificate-creator: leaving other certificates for ${domain} in place: ${describe(others)}`
       );
     }
-    return target;
+    return { target, described };
   }
 
   writeCertificateInfoToFile(certificateArn) {
@@ -458,9 +458,7 @@ class CreateCertificatePlugin {
           this.serverless.cli.log(
             `Certificate for ${this.domain} in ${this.region} is still pending validation with arn "${existingCert.CertificateArn}". Re-running the DNS validation step ...`
           );
-          return this.validateRequestedCertificate(existingCert.CertificateArn, {
-            repair: true,
-          });
+          return this.validateRequestedCertificate(existingCert.CertificateArn);
         }
         if (existingCert) {
           this.serverless.cli.log(
@@ -515,7 +513,28 @@ class CreateCertificatePlugin {
       const certificate = await this.acm.send(
         new DescribeCertificateCommand({ CertificateArn: certificateArn })
       );
+      const status = certificate.Certificate.Status;
+      if (status === "ISSUED") {
+        return certificate;
+      }
+      if (status && status !== "PENDING_VALIDATION") {
+        throw new Error(
+          `serverless-certificate-creator: certificate ${certificateArn} is ${status}${
+            certificate.Certificate.FailureReason
+              ? ` (${certificate.Certificate.FailureReason})`
+              : ""
+          }, it cannot be validated. Fix the cause, remove the certificate and run create-cert again.`
+        );
+      }
       const options = certificate.Certificate.DomainValidationOptions || [];
+      const notDns = options.filter(
+        (option) => option.ValidationMethod && option.ValidationMethod !== "DNS"
+      );
+      if (notDns.length > 0) {
+        throw new Error(
+          `serverless-certificate-creator: certificate ${certificateArn} uses ${[...new Set(notDns.map((o) => o.ValidationMethod))].join(", ")} validation for ${notDns.map((o) => o.DomainName).join(", ")}; only DNS validation is supported. Remove the certificate and run create-cert again.`
+        );
+      }
       const missing =
         options.length === 0
           ? [certificate.Certificate.DomainName || this.domain]
@@ -537,43 +556,28 @@ class CreateCertificatePlugin {
     }
   }
 
-  validateRequestedCertificate(certificateArn, { repair = false } = {}) {
+  validateRequestedCertificate(certificateArn) {
     return this.describeWithValidationRecords(certificateArn)
       .then(async (certificate) => {
+        const arn = certificate.Certificate.CertificateArn;
         this.serverless.cli.log(
-          `got cert info: ${certificate.Certificate.CertificateArn} - ${certificate.Certificate.Status}`
+          `got cert info: ${arn} - ${certificate.Certificate.Status}`
         );
         const result = await this.createRecordSetForDnsValidation(certificate);
-        await this.tagCertificate(certificate.Certificate.CertificateArn);
+        await this.tagCertificate(arn);
+        if (result.unmatched.length > 0) {
+          throw new Error(
+            `serverless-certificate-creator: no configured hosted zone covers ${result.unmatched.join(", ")}, so certificate ${arn} cannot validate. Records for the other domains were created; add the hosted zone to the config and run create-cert again.`
+          );
+        }
         if (!this.waitForValidation) {
           this.serverless.cli.log(
-            `certificate ${certificate.Certificate.CertificateArn} is ${certificate.Certificate.Status}; waitForValidation is false, not waiting for validation`
+            `certificate ${arn} is ${certificate.Certificate.Status}; waitForValidation is false, not waiting for validation`
           );
-          this.writeCertificateInfoToFile(certificate.Certificate.CertificateArn);
+          this.writeCertificateInfoToFile(arn);
           return;
         }
-        if (!repair) {
-          return this.waitUntilCertificateIsValidated(
-            certificate.Certificate.CertificateArn
-          );
-        }
-        if (result.created === 0) {
-          const waiting = (certificate.Certificate.DomainValidationOptions || [])
-            .filter((option) => option.ValidationStatus !== "SUCCESS")
-            .map((option) => option.DomainName);
-          this.serverless.cli.log(
-            `certificate ${certificate.Certificate.CertificateArn} is still ${certificate.Certificate.Status}; no validation record was created in this run${
-              result.unmatched.length
-                ? `, and no configured hosted zone covers ${result.unmatched.join(", ")}`
-                : ""
-            }${waiting.length ? `; ACM is still waiting for ${waiting.join(", ")}` : ""}. Not waiting for validation; fix the missing record(s) and run create-cert again.`
-          );
-          return;
-        }
-        return this.waitUntilCertificateIsValidated(
-          certificate.Certificate.CertificateArn,
-          { maxWaitTime: 120, toleratePending: true }
-        );
+        return this.waitUntilCertificateIsValidated(arn);
       })
       .catch((error) => {
         this.serverless.cli.log("could not get cert info", error);
@@ -595,7 +599,7 @@ class CreateCertificatePlugin {
       `Trying to delete certificate for ${this.domain} in ${this.region} ...`
     );
     return this.getCertificateForRemoval(this.domain)
-      .then((existingCert) => {
+      .then(({ target: existingCert, described }) => {
         if (!existingCert) {
           this.serverless.cli.log(
             `Certificate for ${this.domain} in ${this.region} does not exist. Skipping ...`
@@ -607,8 +611,10 @@ class CreateCertificatePlugin {
           CertificateArn: existingCert.CertificateArn,
         };
 
-        return this.acm
-          .send(new DescribeCertificateCommand(params))
+        return (described
+          ? Promise.resolve(described)
+          : this.acm.send(new DescribeCertificateCommand(params))
+        )
           .then((certificate) =>
             this.acm
               .send(new DeleteCertificateCommand(params))
@@ -643,10 +649,7 @@ class CreateCertificatePlugin {
       });
   }
 
-  waitUntilCertificateIsValidated(
-    certificateArn,
-    { maxWaitTime = 900, toleratePending = false } = {}
-  ) {
+  waitUntilCertificateIsValidated(certificateArn, { maxWaitTime = 900 } = {}) {
     this.serverless.cli.log("waiting until certificate is validated...");
     var params = {
       CertificateArn: certificateArn /* required */,
@@ -662,12 +665,6 @@ class CreateCertificatePlugin {
         this.writeCertificateInfoToFile(certificateArn);
       })
       .catch((error) => {
-        if (toleratePending && error.name === "TimeoutError") {
-          this.serverless.cli.log(
-            `certificate ${certificateArn} is not validated yet after ${maxWaitTime} s; the record was just created, so it should validate soon. Not waiting longer.`
-          );
-          return;
-        }
         this.serverless.cli.log("certificate validation failed", error);
         console.log("problem", error);
         throw error;
@@ -965,18 +962,27 @@ class CreateCertificatePlugin {
             value: cert[property],
           };
         } else {
-          this.serverless.cli.consoleLog(
-            chalk.yellow(
-              "Warning, certificate or certificate property was not found. Returning a null value instead!"
-            )
+          return this.missingCertificateWarning(domainName, cert, "a null value").then(
+            () => ({ value: null })
           );
-
-          return {
-            value: null,
-          };
         }
       })
       .catch((error) => this.rethrowResolverError(error));
+  }
+
+  async missingCertificateWarning(domain, cert, fallback) {
+    let message = `Warning, certificate or certificate property was not found. Returning ${fallback} instead!`;
+    if (!cert) {
+      const pending = (
+        await this.findCertificates(domain, { cached: true })
+      ).filter((c) => c.Status === "PENDING_VALIDATION");
+      if (pending.length > 0) {
+        message = `Warning, no ISSUED certificate matches ${domain}, but ${pending
+          .map((c) => `${c.CertificateArn} is ${c.Status}`)
+          .join(", ")}. If create-cert ran with waitForValidation: false, wait until ACM has validated it. Returning ${fallback} instead!`;
+      }
+    }
+    this.serverless.cli.consoleLog(chalk.yellow(message));
   }
 
   rethrowResolverError(error) {
@@ -1025,12 +1031,9 @@ class CreateCertificatePlugin {
         if (cert && cert[property]) {
           return cert[property];
         } else {
-          this.serverless.cli.consoleLog(
-            chalk.yellow(
-              "Warning, certificate or certificate property was not found. Returning an empty string instead!"
-            )
+          return this.missingCertificateWarning(domainName, cert, "an empty string").then(
+            () => ""
           );
-          return "";
         }
       })
       .catch((error) => this.rethrowResolverError(error));
