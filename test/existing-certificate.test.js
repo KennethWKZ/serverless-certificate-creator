@@ -4,138 +4,400 @@ import CreateCertificatePlugin from "../index.js";
 
 const DOMAIN = "orbit.example.com";
 const arn = (n) => `arn:aws:acm:us-east-1:111111111111:certificate/${n}`;
-const cert = (n, Status, NotAfter, DomainName = DOMAIN) => ({
+const d = (v) => (v ? new Date(v) : undefined);
+const cert = (n, Status, extra = {}, DomainName = DOMAIN) => ({
   CertificateArn: arn(n),
   DomainName,
   Status,
-  NotAfter: NotAfter && new Date(NotAfter),
+  ...Object.fromEntries(Object.entries(extra).map(([k, v]) => [k, d(v)])),
+});
+const record = { Name: "_abc.orbit.example.com.", Type: "CNAME", Value: "_def.acm-validations.aws." };
+const describeResult = (n) => ({
+  Certificate: {
+    CertificateArn: arn(n),
+    DomainValidationOptions: [{ DomainName: DOMAIN, ResourceRecord: record }],
+  },
 });
 
-function build(summaries, options = {}) {
+function build(summaries, { config = {}, pages, records = [], utils, version = "3.0.0" } = {}) {
   const logs = [];
+  const out = [];
+  const calls = [];
   const serverless = {
-    cli: { log: (m) => logs.push(m), consoleLog: (m) => logs.push(m) },
-    service: { custom: { customCertificate: { certificateName: DOMAIN } } },
+    cli: { log: (m) => logs.push(String(m)), consoleLog: (m) => out.push(String(m)) },
+    service: {
+      custom: {
+        customCertificate: {
+          certificateName: DOMAIN,
+          hostedZoneIds: ["Z1"],
+          ...config,
+        },
+      },
+    },
     providers: { aws: {} },
+    utils: { getVersion: () => version },
   };
-  const plugin = new CreateCertificatePlugin(serverless, {});
-  plugin.domain = DOMAIN;
-  plugin.failOnMultiple = options.failOnMultiple === true;
-  plugin.acm = {
-    send: async () => ({ CertificateSummaryList: summaries }),
+  const plugin = new CreateCertificatePlugin(serverless, {}, utils);
+  const listPages = pages || [summaries];
+  const acm = async (cmd) => {
+    const name = cmd.constructor.name;
+    calls.push({ name, input: cmd.input });
+    if (name === "ListCertificatesCommand") {
+      assert.ok(cmd.input.Includes.keyTypes.includes("EC_prime256v1"));
+      const i = cmd.input.NextToken ? Number(cmd.input.NextToken) : 0;
+      return {
+        CertificateSummaryList: listPages[i],
+        NextToken: i + 1 < listPages.length ? String(i + 1) : undefined,
+      };
+    }
+    if (name === "DescribeCertificateCommand") {
+      return describeResult(cmd.input.CertificateArn.split("/")[1]);
+    }
+    if (name === "RequestCertificateCommand") {
+      throw new Error("REQUEST_CERTIFICATE_CALLED");
+    }
+    return {};
   };
-  return { plugin, logs };
+  const route53 = async (cmd) => {
+    const name = cmd.constructor.name;
+    calls.push({ name, input: cmd.input });
+    if (name === "ListHostedZonesCommand") {
+      return { HostedZones: [{ Id: "/hostedzone/Z1", Name: "example.com." }] };
+    }
+    if (name === "ListResourceRecordSetsCommand") {
+      return { ResourceRecordSets: records, IsTruncated: false };
+    }
+    return {};
+  };
+  plugin.init = async () => {
+    await plugin.initializeVariables();
+    plugin.acm = { send: acm };
+    plugin.route53 = { send: route53 };
+    return plugin;
+  };
+  const names = () => calls.map((c) => c.name);
+  return { plugin, logs, out, calls, names };
 }
 
-describe("getExistingCertificate", () => {
+const ready = async (summaries, opts) => {
+  const t = build(summaries, opts);
+  await t.plugin.init();
+  return t;
+};
+const arnOf = async (t, domain = DOMAIN) =>
+  (await t.plugin.getExistingCertificate(domain))?.CertificateArn;
+
+describe("selection", () => {
   it("returns undefined when nothing matches", async () => {
-    const t = build([]);
-    assert.equal(await t.plugin.getExistingCertificate(), undefined);
+    const t = await ready([]);
+    assert.equal(await arnOf(t), undefined);
   });
 
   it("returns a single ISSUED certificate without warning", async () => {
-    const t = build([cert(1, "ISSUED", "2027-01-01")]);
-    assert.equal((await t.plugin.getExistingCertificate()).CertificateArn, arn(1));
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })]);
+    assert.equal(await arnOf(t), arn(1));
     assert.equal(t.logs.length, 0);
   });
 
-  it("ignores a lone PENDING_VALIDATION certificate", async () => {
-    const t = build([cert(1, "PENDING_VALIDATION")]);
-    assert.equal(await t.plugin.getExistingCertificate(), undefined);
-  });
-
-  it("getExistingOrPendingCertificate still returns the pending one", async () => {
-    const t = build([cert(1, "PENDING_VALIDATION"), cert(2, "FAILED")]);
-    assert.equal(
-      (await t.plugin.getExistingOrPendingCertificate()).CertificateArn,
-      arn(1)
-    );
-  });
-
-  it("prefers ISSUED over PENDING_VALIDATION in the create lookup", async () => {
-    const t = build([cert(1, "PENDING_VALIDATION"), cert(2, "ISSUED", "2027-01-01")]);
-    assert.equal(
-      (await t.plugin.getExistingOrPendingCertificate()).CertificateArn,
-      arn(2)
-    );
-  });
-
-  it("picks the latest NotAfter of two ISSUED and warns with both ARNs", async () => {
-    const t = build([
-      cert(1, "ISSUED", "2027-01-01"),
-      cert(2, "ISSUED", "2028-01-01"),
-    ]);
-    assert.equal((await t.plugin.getExistingCertificate()).CertificateArn, arn(2));
-    assert.equal(t.logs.length, 1);
-    assert.match(t.logs[0], new RegExp(arn(1)));
-    assert.match(t.logs[0], new RegExp(arn(2)));
-    assert.match(t.logs[0], /Using the latest expiring/);
-  });
-
-  for (const reversed of [false, true]) {
-    it(`breaks an equal NotAfter by newest NotBefore (reversed=${reversed})`, async () => {
-      const old = { ...cert(1, "ISSUED", "2027-05-27"), NotBefore: new Date("2026-11-24"), ImportedAt: new Date("2026-11-25") };
-      const fresh = { ...cert(2, "ISSUED", "2027-05-27"), NotBefore: new Date("2026-12-16"), ImportedAt: new Date("2026-12-16") };
-      const t = build(reversed ? [fresh, old] : [old, fresh]);
-      assert.equal((await t.plugin.getExistingCertificate()).CertificateArn, arn(2));
-      assert.match(t.logs[0], /latest expiring, then newest/);
-    });
-  }
-
-  for (const reversed of [false, true]) {
-    it(`falls back to ImportedAt when NotAfter and NotBefore tie (reversed=${reversed})`, async () => {
-      const a = { ...cert(1, "ISSUED", "2027-05-27"), NotBefore: new Date("2026-12-16"), ImportedAt: new Date("2026-12-16T01:00:00Z") };
-      const b = { ...cert(2, "ISSUED", "2027-05-27"), NotBefore: new Date("2026-12-16"), ImportedAt: new Date("2026-12-16T09:00:00Z") };
-      const t = build(reversed ? [b, a] : [a, b]);
-      assert.equal((await t.plugin.getExistingCertificate()).CertificateArn, arn(2));
-    });
-  }
-
-  it("prefers ISSUED over EXPIRED even when EXPIRED is listed first", async () => {
-    const t = build([
-      cert(1, "EXPIRED", "2030-01-01"),
-      cert(2, "ISSUED", "2027-01-01"),
-    ]);
-    assert.equal((await t.plugin.getExistingCertificate()).CertificateArn, arn(2));
-    assert.equal(t.logs.length, 0);
-  });
-
-  it("throws with every ARN when failOnMultiple is set", async () => {
-    const t = build(
-      [cert(1, "ISSUED", "2027-01-01"), cert(2, "ISSUED", "2028-01-01")],
-      { failOnMultiple: true }
-    );
-    await assert.rejects(t.plugin.getExistingCertificate(), (e) => {
-      assert.ok(e.message.includes(arn(1)) && e.message.includes(arn(2)));
-      return true;
-    });
-  });
-
-  it("does not throw with failOnMultiple when only one is ISSUED", async () => {
-    const t = build(
-      [cert(1, "ISSUED", "2027-01-01"), cert(2, "EXPIRED", "2026-01-01")],
-      { failOnMultiple: true }
-    );
-    assert.equal((await t.plugin.getExistingCertificate()).CertificateArn, arn(1));
+  it("ignores a lone PENDING_VALIDATION certificate for the resolver lookup", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    assert.equal(await arnOf(t), undefined);
   });
 
   it("ignores other domains", async () => {
-    const t = build([
-      cert(1, "ISSUED", "2030-01-01", "other.example.com"),
-      cert(2, "ISSUED", "2027-01-01"),
+    const t = await ready([
+      cert(1, "ISSUED", { NotBefore: "2030-01-01" }, "other.example.com"),
+      cert(2, "ISSUED", { NotBefore: "2026-01-01" }),
     ]);
-    assert.equal((await t.plugin.getExistingCertificate()).CertificateArn, arn(2));
+    assert.equal(await arnOf(t), arn(2));
     assert.equal(t.logs.length, 0);
   });
 
-  it("resolves the domain given to the variable resolver", async () => {
-    const t = build([cert(1, "ISSUED", "2027-01-01", "other.example.com")]);
-    t.plugin.initialized = true;
-    t.plugin.enabled = true;
-    const r = await t.plugin.getCertificateProperty({
-      address: "CertificateArn",
-      params: ["other.example.com"],
+  it("prefers ISSUED over EXPIRED even when EXPIRED is listed first", async () => {
+    const t = await ready([
+      cert(1, "EXPIRED", { NotBefore: "2030-01-01", NotAfter: "2031-01-01" }),
+      cert(2, "ISSUED", { NotBefore: "2026-01-01" }),
+    ]);
+    assert.equal(await arnOf(t), arn(2));
+    assert.equal(t.logs.length, 0);
+  });
+
+  const cases = {
+    "H1: a reissue that expires earlier than the original wins": [
+      cert(1, "ISSUED", { NotBefore: "2027-04-01", NotAfter: "2027-10-01" }),
+      cert(2, "ISSUED", { NotBefore: "2027-05-01", NotAfter: "2027-08-09" }),
+      arn(2),
+    ],
+    "orbit: equal NotAfter, newer NotBefore wins": [
+      cert(1, "ISSUED", { NotBefore: "2026-11-24", NotAfter: "2027-05-27", ImportedAt: "2026-11-25" }),
+      cert(2, "ISSUED", { NotBefore: "2026-12-16", NotAfter: "2027-05-27", ImportedAt: "2026-12-16" }),
+      arn(2),
+    ],
+    "Amazon-issued: equal NotBefore, later IssuedAt wins": [
+      cert(1, "ISSUED", { NotBefore: "2026-12-16", NotAfter: "2027-05-27", IssuedAt: "2026-12-16T01:00:00Z" }),
+      cert(2, "ISSUED", { NotBefore: "2026-12-16", NotAfter: "2027-01-27", IssuedAt: "2026-12-16T09:00:00Z" }),
+      arn(2),
+    ],
+    "equal NotBefore and added time: later NotAfter wins": [
+      cert(1, "ISSUED", { NotBefore: "2026-12-16", NotAfter: "2027-01-01" }),
+      cert(2, "ISSUED", { NotBefore: "2026-12-16", NotAfter: "2027-02-01" }),
+      arn(2),
+    ],
+    "full tie is decided by ARN": [
+      cert(2, "ISSUED", { NotBefore: "2026-12-16" }),
+      cert(1, "ISSUED", { NotBefore: "2026-12-16" }),
+      arn(1),
+    ],
+  };
+  for (const [name, [x, y, expected]] of Object.entries(cases)) {
+    for (const order of ["as listed", "reversed"]) {
+      it(`${name} (${order})`, async () => {
+        const t = await ready(order === "reversed" ? [y, x] : [x, y]);
+        assert.equal(await arnOf(t), expected);
+        assert.equal(t.logs.length, 1);
+        assert.match(t.logs[0], new RegExp(arn(1)));
+        assert.match(t.logs[0], new RegExp(arn(2)));
+        assert.match(t.logs[0], /newest/);
+      });
+    }
+  }
+
+  it("the old-style lookup ranks two PENDING certificates by newest CreatedAt, either order", async () => {
+    for (const list of [
+      [cert(1, "PENDING_VALIDATION", { CreatedAt: "2026-12-01" }), cert(2, "PENDING_VALIDATION", { CreatedAt: "2026-12-10" })],
+      [cert(2, "PENDING_VALIDATION", { CreatedAt: "2026-12-10" }), cert(1, "PENDING_VALIDATION", { CreatedAt: "2026-12-01" })],
+    ]) {
+      const t = await ready(list);
+      assert.equal((await t.plugin.getExistingOrPendingCertificate(DOMAIN)).CertificateArn, arn(2));
+    }
+  });
+
+  it("issued-or-pending prefers ISSUED over PENDING", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION"), cert(2, "ISSUED", { NotBefore: "2026-01-01" })]);
+    assert.equal((await t.plugin.getExistingOrPendingCertificate(DOMAIN)).CertificateArn, arn(2));
+  });
+
+  it("follows pagination across two pages", async () => {
+    const t = await ready(null, {
+      pages: [[cert(1, "ISSUED", { NotBefore: "2026-01-01" })], [cert(2, "ISSUED", { NotBefore: "2026-06-01" })]],
     });
+    assert.equal(await arnOf(t), arn(2));
+    assert.equal(t.names().filter((n) => n === "ListCertificatesCommand").length, 2);
+  });
+});
+
+describe("failOnMultiple parsing (M5)", () => {
+  const multi = [cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "ISSUED", { NotBefore: "2026-06-01" })];
+  for (const value of [true, "true"]) {
+    it(`throws with every ARN for ${JSON.stringify(value)}`, async () => {
+      const t = await ready(multi, { config: { failOnMultiple: value } });
+      await assert.rejects(arnOf(t), (e) => {
+        assert.ok(e.message.includes(arn(1)) && e.message.includes(arn(2)));
+        return true;
+      });
+    });
+  }
+  for (const value of [false, "false", undefined]) {
+    it(`warns and picks one for ${JSON.stringify(value)}`, async () => {
+      const t = await ready(multi, { config: { failOnMultiple: value } });
+      assert.equal(await arnOf(t), arn(2));
+    });
+  }
+  it("throws on an ambiguous value", async () => {
+    const t = build(multi, { config: { failOnMultiple: "yes" } });
+    await assert.rejects(t.plugin.initializeVariables(), /failOnMultiple must be true or false, got 'yes'/);
+  });
+  it("does not throw with one ISSUED and failOnMultiple set", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "EXPIRED")], { config: { failOnMultiple: true } });
+    assert.equal(await arnOf(t), arn(1));
+  });
+  it("keeps the enabled parsing message", () => {
+    const t = build([], { config: { enabled: "maybe" } });
+    assert.throws(() => t.plugin.evaluateEnabled(), /Ambiguous enablement boolean: 'maybe'/);
+  });
+});
+
+describe("warnings go through the plugin logger", () => {
+  const multi = [cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "ISSUED", { NotBefore: "2026-06-01" })];
+  it("uses log.warning when the plugin was given utils", async () => {
+    const warnings = [];
+    const t = await ready(multi, { utils: { log: { warning: (m) => warnings.push(m) } } });
+    await arnOf(t);
+    assert.equal(warnings.length, 1);
+    assert.equal(t.logs.length, 0);
+  });
+  it("falls back to serverless.cli.log", async () => {
+    const t = await ready(multi);
+    await arnOf(t);
+    assert.equal(t.logs.length, 1);
+  });
+});
+
+describe("resolvers", () => {
+  const multi = [cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "ISSUED", { NotBefore: "2026-06-01" })];
+
+  it("new-style resolver uses the requested domain", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" }, "other.example.com")]);
+    const r = await t.plugin.getCertificateProperty({ address: "CertificateArn", params: ["other.example.com"] });
     assert.equal(r.value, arn(1));
+  });
+
+  it("old-style resolver returns the newest certificate", async () => {
+    const t = await ready(multi);
+    assert.equal(await t.plugin.getCertificatePropertyOld(`certificate:${DOMAIN}.CertificateArn`), arn(2));
+  });
+
+  it("returns null or empty for a missing domain, never the configured certificate (L2)", async () => {
+    const t = await ready(multi);
+    assert.deepEqual(await t.plugin.getCertificateProperty({ address: "CertificateArn", params: [] }), { value: null });
+    assert.equal(await t.plugin.getCertificatePropertyOld("certificate:.CertificateArn"), "");
+    assert.equal(t.calls.length, 0);
+  });
+
+  it("lists once and warns once per domain for repeated lookups (L5)", async () => {
+    const t = await ready(multi);
+    for (const address of ["CertificateArn", "Status", "DomainName"]) {
+      await t.plugin.getCertificateProperty({ address, params: [DOMAIN] });
+    }
+    assert.equal(t.names().filter((n) => n === "ListCertificatesCommand").length, 1);
+    assert.equal(t.logs.filter((l) => l.includes("WARNING")).length, 1);
+  });
+
+  it("gives failOnMultiple its own error message", async () => {
+    const t = await ready(multi, { config: { failOnMultiple: true } });
+    await assert.rejects(t.plugin.getCertificateProperty({ address: "CertificateArn", params: [DOMAIN] }), /failOnMultiple/);
+    assert.ok(t.logs.some((l) => l.includes("more than one ISSUED certificate matches")));
+    assert.ok(!t.logs.some((l) => l.includes("attempting to create")));
+  });
+});
+
+describe("certificateSummary", () => {
+  it("does not throw with failOnMultiple and prints the ARNs as a warning (M1)", async () => {
+    const t = await ready(
+      [cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "ISSUED", { NotBefore: "2026-06-01" })],
+      { config: { failOnMultiple: true } }
+    );
+    assert.equal(await t.plugin.certificateSummary(), true);
+    const text = t.out.join("\n");
+    assert.ok(text.includes(arn(1)) && text.includes(arn(2)));
+  });
+
+  it("shows the status of a pending certificate instead of 'No certificate found' (L3)", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    await t.plugin.certificateSummary();
+    const text = t.out.join("\n");
+    assert.ok(text.includes(arn(1)) && text.includes("PENDING_VALIDATION"));
+    assert.ok(!text.includes("No certificate found"));
+  });
+
+  it("says so when nothing matches", async () => {
+    const t = await ready([]);
+    await t.plugin.certificateSummary();
+    assert.ok(t.out.join("\n").includes("No certificate found"));
+  });
+});
+
+describe("createCertificate", () => {
+  it("does not request a duplicate while one is PENDING_VALIDATION", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("RequestCertificateCommand"));
+  });
+
+  it("requests a new certificate when only an EXPIRED one exists", async () => {
+    const t = await ready([cert(1, "EXPIRED")]);
+    await assert.rejects(t.plugin.createCertificate(), /REQUEST_CERTIFICATE_CALLED/);
+    assert.ok(t.names().includes("RequestCertificateCommand"));
+  });
+
+  it("treats an identical existing validation record as success (M4)", async () => {
+    const t = await ready([], {
+      records: [{ Name: "_abc.orbit.example.com.", Type: "CNAME", ResourceRecords: [{ Value: "_def.acm-validations.aws." }] }],
+    });
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+
+  it("creates the validation record when none exists", async () => {
+    const t = await ready([]);
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    const change = t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand");
+    assert.equal(change.input.ChangeBatch.Changes[0].Action, "CREATE");
+  });
+
+  it("still sends CREATE when the existing record has another value", async () => {
+    const t = await ready([], {
+      records: [{ Name: "_abc.orbit.example.com.", Type: "CNAME", ResourceRecords: [{ Value: "other.example." }] }],
+    });
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    assert.ok(t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+
+  it("uses UPSERT without listing records when rewriteRecords is set", async () => {
+    const t = await ready([], { config: { rewriteRecords: true } });
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    assert.ok(!t.names().includes("ListResourceRecordSetsCommand"));
+    assert.equal(t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand").input.ChangeBatch.Changes[0].Action, "UPSERT");
+  });
+});
+
+describe("deleteCertificate", () => {
+  const dnsRecords = [{ Name: record.Name, Type: "CNAME", ResourceRecords: [{ Value: record.Value }] }];
+
+  it("refuses when two ISSUED certificates match, whatever failOnMultiple says (M2)", async () => {
+    for (const failOnMultiple of [false, true]) {
+      const t = await ready(
+        [cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "ISSUED", { NotBefore: "2026-06-01" })],
+        { config: { failOnMultiple }, records: dnsRecords }
+      );
+      await assert.rejects(t.plugin.deleteCertificate(), (e) => {
+        assert.ok(e.message.includes(arn(1)) && e.message.includes(arn(2)));
+        return true;
+      });
+      assert.ok(!t.names().includes("DeleteCertificateCommand"));
+      assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+    }
+  });
+
+  it("refuses when an ISSUED and a dead certificate both match", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "EXPIRED")]);
+    await assert.rejects(t.plugin.deleteCertificate(), /refusing to remove/);
+    assert.ok(!t.names().includes("DeleteCertificateCommand"));
+  });
+
+  it("deletes the certificate first, then the validation DNS records (M2)", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })], { records: dnsRecords });
+    await t.plugin.deleteCertificate();
+    const order = t.names();
+    assert.ok(order.indexOf("DeleteCertificateCommand") < order.indexOf("ChangeResourceRecordSetsCommand"));
+    assert.equal(t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand").input.ChangeBatch.Changes[0].Action, "DELETE");
+  });
+
+  it("keeps the DNS records when DeleteCertificate fails", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })], { records: dnsRecords });
+    const send = t.plugin.acm.send;
+    t.plugin.acm.send = async (cmd) => {
+      if (cmd.constructor.name === "DeleteCertificateCommand") {
+        throw new Error("ResourceInUse");
+      }
+      return send(cmd);
+    };
+    await assert.rejects(t.plugin.deleteCertificate(), /ResourceInUse/);
+    assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+
+  for (const status of ["FAILED", "VALIDATION_TIMED_OUT", "EXPIRED", "INACTIVE", "REVOKED", "PENDING_VALIDATION"]) {
+    it(`cleans up a lone ${status} certificate (M3)`, async () => {
+      const t = await ready([cert(1, status)], { records: dnsRecords });
+      await t.plugin.deleteCertificate();
+      assert.ok(t.names().includes("DeleteCertificateCommand"));
+    });
+  }
+
+  it("skips when nothing matches", async () => {
+    const t = await ready([]);
+    await t.plugin.deleteCertificate();
+    assert.ok(!t.names().includes("DeleteCertificateCommand"));
+    assert.ok(t.logs.some((l) => l.includes("does not exist")));
   });
 });

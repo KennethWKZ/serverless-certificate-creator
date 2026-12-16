@@ -116,13 +116,15 @@ Certificates are also automatically created during `serverless deploy` and clean
 | `certInfoFileName` | No | `cert-info.yml` | Filename(s) for certificate info output |
 | `rewriteRecords` | No | `false` | Use UPSERT instead of CREATE for DNS validation records |
 | `enabled` | No | `true` | Enable/disable the plugin for a given stage |
-| `failOnMultiple` | No | `false` | Throw instead of picking one when two or more `ISSUED` certificates match `certificateName` |
+| `failOnMultiple` | No | `false` | `true` or `"true"` makes every lookup (the `certificate` resolvers, `create-cert`) throw instead of picking one when two or more `ISSUED` certificates match the domain. The deploy summary only prints a warning. Any value other than `true`/`false` is an error |
 
 ## Certificate selection
 
-Only certificates with status `ISSUED` are used by the `certificate` variable resolvers, the deploy summary, `create-cert` and `remove-cert`. When several `ISSUED` certificates match the same domain (for example during a reissue), the one with the latest `NotAfter` is used (a reissue can keep the old expiry, so ties go to the latest `NotBefore`, then the latest of `IssuedAt`, `ImportedAt` and `CreatedAt`) and a warning lists every matching ARN and the chosen one. Set `failOnMultiple: true` to throw instead.
+The `certificate` variable resolvers and the deploy summary use only certificates with status `ISSUED` (the summary also shows a `PENDING_VALIDATION` one, with its status). When several `ISSUED` certificates match the same domain (for example during a reissue), the newest is used: latest `NotBefore`, then the latest of `IssuedAt`, `ImportedAt` and `CreatedAt`, then the latest `NotAfter`, then `CertificateArn` so the result is always the same. Expiry is not the first key because a reissue can expire earlier than the original (shorter certificate lifetimes) or keep the old expiry. A warning lists every matching ARN and the chosen one, once per domain. With `failOnMultiple` the lookup throws instead.
 
-`create-cert` and `remove-cert` also see a certificate still in `PENDING_VALIDATION` when no `ISSUED` one exists, so a request in flight is not duplicated. Expired and failed certificates are ignored.
+`create-cert` uses the same rule, and also treats a certificate still in `PENDING_VALIDATION` as existing, so a request in flight is not duplicated. When only an `EXPIRED`, `FAILED` or other dead certificate exists, `create-cert` requests a new one. If the DNS validation record already exists with the same name, type and value (ACM reuses it per domain), it is left as is; with a different value the `CREATE` still fails unless `rewriteRecords` is set.
+
+`remove-cert` refuses when more than one certificate matches the domain (any status), listing the ARNs, whatever `failOnMultiple` says: delete the extra ones in ACM first. With a single match of any status it deletes the certificate first and the DNS validation records only after that succeeded.
 
 # Combine with serverless-domain-manager
 

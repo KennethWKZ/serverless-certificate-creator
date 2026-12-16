@@ -31,9 +31,12 @@ class CreateCertificatePlugin {
   getEchoTestValue(src) {
     return src.slice(5);
   }
-  constructor(serverless, options) {
+  constructor(serverless, options, utils = {}) {
     this.serverless = serverless;
     this.options = options;
+    this.pluginLog = utils.log;
+    this.certificateListCache = null;
+    this.warnedDomains = new Set();
     this.initialized = false;
     this.commands = {
       "create-cert": {
@@ -147,7 +150,11 @@ class CreateCertificatePlugin {
         this.subjectAlternativeNames =
           customCertificate.subjectAlternativeNames || [];
         this.tags = customCertificate.tags || {};
-        this.failOnMultiple = customCertificate.failOnMultiple === true;
+        this.failOnMultiple = this.parseBooleanOption(
+          customCertificate.failOnMultiple,
+          "failOnMultiple",
+          false
+        );
       }
       this.initialized = true;
     }
@@ -172,16 +179,36 @@ class CreateCertificatePlugin {
     if (enabled === undefined) {
       return true;
     }
-    if (typeof enabled === "boolean") {
-      return enabled;
-    } else if (typeof enabled === "string" && enabled === "true") {
+    const parsed = this.parseBooleanOption(enabled, "enabled", true, true);
+    return parsed;
+  }
+
+  parseBooleanOption(value, name, defaultValue, enablement = false) {
+    if (value === undefined) {
+      return defaultValue;
+    }
+    if (typeof value === "boolean") {
+      return value;
+    }
+    if (value === "true") {
       return true;
-    } else if (typeof enabled === "string" && enabled === "false") {
+    }
+    if (value === "false") {
       return false;
     }
     throw new Error(
-      `serverless-certificate-creator: Ambiguous enablement boolean: '${enabled}'`
+      enablement
+        ? `serverless-certificate-creator: Ambiguous enablement boolean: '${value}'`
+        : `serverless-certificate-creator: ${name} must be true or false, got '${value}'`
     );
+  }
+
+  warn(message) {
+    if (this.pluginLog && typeof this.pluginLog.warning === "function") {
+      this.pluginLog.warning(message);
+    } else {
+      this.serverless.cli.log(message);
+    }
   }
 
   reportDisabled() {
@@ -270,57 +297,88 @@ class CreateCertificatePlugin {
     });
   }
 
-  async findCertificates(domain) {
-    const data = await this.listCertificates();
+  async findCertificates(domain, { cached = false } = {}) {
+    let data;
+    if (cached) {
+      if (!this.certificateListCache) {
+        this.certificateListCache = this.listCertificates().catch((error) => {
+          this.certificateListCache = null;
+          throw error;
+        });
+      }
+      data = await this.certificateListCache;
+    } else {
+      data = await this.listCertificates();
+    }
     return data.filter((cert) => cert.DomainName === domain);
   }
 
-  selectIssuedCertificate(matches, domain) {
+  selectIssuedCertificate(matches, domain, { once = false } = {}) {
     const time = (d) => (d ? new Date(d).getTime() : 0);
-    const added = (c) => Math.max(time(c.IssuedAt), time(c.ImportedAt), time(c.CreatedAt));
+    const added = (c) =>
+      Math.max(time(c.IssuedAt), time(c.ImportedAt), time(c.CreatedAt));
     const issued = matches
       .filter((cert) => cert.Status === "ISSUED")
       .sort(
         (a, b) =>
-          time(b.NotAfter) - time(a.NotAfter) ||
           time(b.NotBefore) - time(a.NotBefore) ||
-          added(b) - added(a)
+          added(b) - added(a) ||
+          time(b.NotAfter) - time(a.NotAfter) ||
+          String(a.CertificateArn).localeCompare(String(b.CertificateArn))
       );
     if (issued.length > 1) {
       const arns = issued.map((cert) => cert.CertificateArn);
       if (this.failOnMultiple) {
-        throw new Error(
+        const error = new Error(
           `serverless-certificate-creator: ${issued.length} ISSUED certificates match ${domain} and failOnMultiple is set: ${arns.join(", ")}`
         );
+        error.code = "MULTIPLE_ISSUED";
+        throw error;
       }
-      this.serverless.cli.log(
-        `serverless-certificate-creator: WARNING ${issued.length} ISSUED certificates match ${domain}: ${arns.join(", ")}. Using the latest expiring, then newest: ${arns[0]}`
-      );
+      if (!once || !this.warnedDomains.has(domain)) {
+        this.warnedDomains.add(domain);
+        this.warn(
+          `serverless-certificate-creator: WARNING ${issued.length} ISSUED certificates match ${domain}: ${arns.join(", ")}. Using the newest (NotBefore, then issue or import time, then latest expiry): ${arns[0]}`
+        );
+      }
     }
     return issued[0];
   }
 
-  async getExistingCertificate(domain = this.domain) {
-    const matches = await this.findCertificates(domain);
-    return this.selectIssuedCertificate(matches, domain);
+  async getExistingCertificate(domain, options) {
+    const matches = await this.findCertificates(domain, options);
+    return this.selectIssuedCertificate(matches, domain, options);
   }
 
   /**
    * Like getExistingCertificate, but falls back to a certificate that is still
-   * PENDING_VALIDATION so create-cert and remove-cert never ignore a request in flight.
+   * PENDING_VALIDATION so create-cert never requests a duplicate.
    */
-  async getExistingOrPendingCertificate(domain = this.domain) {
-    const matches = await this.findCertificates(domain);
+  async getExistingOrPendingCertificate(domain, options) {
+    const matches = await this.findCertificates(domain, options);
     return (
-      this.selectIssuedCertificate(matches, domain) ||
+      this.selectIssuedCertificate(matches, domain, options) ||
       matches
         .filter((cert) => cert.Status === "PENDING_VALIDATION")
         .sort(
           (a, b) =>
             (b.CreatedAt ? new Date(b.CreatedAt).getTime() : 0) -
-            (a.CreatedAt ? new Date(a.CreatedAt).getTime() : 0)
+              (a.CreatedAt ? new Date(a.CreatedAt).getTime() : 0) ||
+            String(a.CertificateArn).localeCompare(String(b.CertificateArn))
         )[0]
     );
+  }
+
+  async getCertificateForRemoval(domain) {
+    const matches = await this.findCertificates(domain);
+    if (matches.length > 1) {
+      throw new Error(
+        `serverless-certificate-creator: refusing to remove, ${matches.length} certificates match ${domain}: ${matches
+          .map((cert) => `${cert.CertificateArn} (${cert.Status})`)
+          .join(", ")}. Delete the extra ones in ACM first.`
+      );
+    }
+    return matches[0];
   }
 
   writeCertificateInfoToFile(certificateArn) {
@@ -354,7 +412,7 @@ class CreateCertificatePlugin {
     this.serverless.cli.log(
       `Trying to create certificate for ${this.domain} in ${this.region} ...`
     );
-    return this.getExistingOrPendingCertificate()
+    return this.getExistingOrPendingCertificate(this.domain)
       .then((existingCert) => {
         if (existingCert) {
           this.serverless.cli.log(
@@ -440,7 +498,7 @@ class CreateCertificatePlugin {
     this.serverless.cli.log(
       `Trying to delete certificate for ${this.domain} in ${this.region} ...`
     );
-    return this.getExistingOrPendingCertificate()
+    return this.getCertificateForRemoval(this.domain)
       .then((existingCert) => {
         if (!existingCert) {
           this.serverless.cli.log(
@@ -456,13 +514,14 @@ class CreateCertificatePlugin {
         return this.acm
           .send(new DescribeCertificateCommand(params))
           .then((certificate) =>
-            this.deleteRecordSetForDnsValidation(certificate)
-          )
-          .then(() => this.acm.send(new DeleteCertificateCommand(params)))
-          .then(() =>
-            this.serverless.cli.log(
-              `deleted cert: ${existingCert.CertificateArn}`
-            )
+            this.acm
+              .send(new DeleteCertificateCommand(params))
+              .then(() => {
+                this.serverless.cli.log(
+                  `deleted cert: ${existingCert.CertificateArn}`
+                );
+                return this.deleteRecordSetForDnsValidation(certificate);
+              })
           )
           .catch((error) => {
             this.serverless.cli.log("could not delete cert", error);
@@ -534,7 +593,11 @@ class CreateCertificatePlugin {
   createRecordSetForDnsValidation(certificate) {
     return this.getHostedZoneIds().then((hostedZoneIds) => {
       return Promise.all(
-        hostedZoneIds.map(({ hostedZoneId, Name }) => {
+        hostedZoneIds.map(async ({ hostedZoneId, Name }) => {
+          const existingRecords = this.rewriteRecords
+            ? []
+            : await this.listResourceRecordSets(hostedZoneId);
+          const normalize = (name) => String(name).toLowerCase().replace(/\.$/, "");
           let changes = Array.from(
             certificate.Certificate.DomainValidationOptions.filter(
               ({ DomainName }) => DomainName.endsWith(Name)
@@ -564,6 +627,26 @@ class CreateCertificatePlugin {
               },
             };
           });
+
+          changes = changes.filter(
+            ({ ResourceRecordSet: wanted }) =>
+              !existingRecords.some(
+                (x) =>
+                  x.Type === wanted.Type &&
+                  normalize(x.Name) === normalize(wanted.Name) &&
+                  (x.ResourceRecords || []).some(
+                    (r) =>
+                      normalize(r.Value) ===
+                      normalize(wanted.ResourceRecords[0].Value)
+                  )
+              )
+          );
+          if (changes.length === 0) {
+            this.serverless.cli.log(
+              "dns validation record(s) already exist with the same value, nothing to create"
+            );
+            return;
+          }
 
           var params = {
             ChangeBatch: {
@@ -611,7 +694,12 @@ class CreateCertificatePlugin {
                   // Ensure unique record Type-Name pairs
                   .reduce(
                     (map, record) =>
-                      map.set(`${record.Type}-${record.Name}`, record),
+                      record.ResourceRecord
+                        ? map.set(
+                            `${record.ResourceRecord.Type}-${record.ResourceRecord.Name}`,
+                            record
+                          )
+                        : map,
                     new Map()
                   )
                   .values()
@@ -730,23 +818,34 @@ class CreateCertificatePlugin {
     if (!this.enabled) {
       return this.reportDisabled();
     }
-    return this.getExistingCertificate().then((existingCertificate) => {
-      this.serverless.cli.consoleLog(
-        chalk.yellow.underline("Serverless Certificate Creator Summary")
+    this.serverless.cli.consoleLog(
+      chalk.yellow.underline("Serverless Certificate Creator Summary")
+    );
+    this.serverless.cli.consoleLog(chalk.yellow("Certificate"));
+    let existingCertificate;
+    try {
+      existingCertificate = await this.getExistingOrPendingCertificate(
+        this.domain
       );
-
-      this.serverless.cli.consoleLog(chalk.yellow("Certificate"));
-      if (!existingCertificate) {
-        this.serverless.cli.consoleLog(
-          `  No certificate found for ${this.domain}`
-        );
-        return true;
+    } catch (error) {
+      if (error.code !== "MULTIPLE_ISSUED") {
+        throw error;
       }
-      this.serverless.cli.consoleLog(
-        `  ${existingCertificate.CertificateArn} => ${existingCertificate.DomainName}`
-      );
+      this.serverless.cli.consoleLog(chalk.yellow(`  Warning: ${error.message}`));
       return true;
-    });
+    }
+    if (!existingCertificate) {
+      this.serverless.cli.consoleLog(`  No certificate found for ${this.domain}`);
+      return true;
+    }
+    const status =
+      existingCertificate.Status === "ISSUED"
+        ? ""
+        : ` (${existingCertificate.Status})`;
+    this.serverless.cli.consoleLog(
+      `  ${existingCertificate.CertificateArn} => ${existingCertificate.DomainName}${status}`
+    );
+    return true;
   }
 
   async getCertificateProperty({ address, params }) {
@@ -758,7 +857,11 @@ class CreateCertificatePlugin {
       return Promise.resolve("");
     }
 
-    return this.getExistingCertificate(domainName)
+    if (!domainName) {
+      return { value: null };
+    }
+
+    return this.getExistingCertificate(domainName, { cached: true, once: true })
       .then((cert) => {
         if (cert && cert[property]) {
           return {
@@ -776,13 +879,21 @@ class CreateCertificatePlugin {
           };
         }
       })
-      .catch((error) => {
-        console.log(this.domain, this.region);
-        this.serverless.cli.log(
-          "Could not find certificate property attempting to create..."
-        );
-        throw error;
-      });
+      .catch((error) => this.rethrowResolverError(error));
+  }
+
+  rethrowResolverError(error) {
+    if (error.code === "MULTIPLE_ISSUED") {
+      this.serverless.cli.log(
+        "Could not resolve certificate: more than one ISSUED certificate matches and failOnMultiple is set"
+      );
+    } else {
+      console.log(this.domain, this.region);
+      this.serverless.cli.log(
+        "Could not find certificate property attempting to create..."
+      );
+    }
+    throw error;
   }
 
   async getCertificatePropertyOld(src) {
@@ -808,7 +919,11 @@ class CreateCertificatePlugin {
       [s, domainName, property] = src.split(":");
     }
 
-    return this.getExistingCertificate(domainName)
+    if (!domainName) {
+      return "";
+    }
+
+    return this.getExistingCertificate(domainName, { cached: true, once: true })
       .then((cert) => {
         if (cert && cert[property]) {
           return cert[property];
@@ -821,13 +936,7 @@ class CreateCertificatePlugin {
           return "";
         }
       })
-      .catch((error) => {
-        console.log(this.domain, this.region);
-        this.serverless.cli.log(
-          "Could not find certificate property attempting to create..."
-        );
-        throw error;
-      });
+      .catch((error) => this.rethrowResolverError(error));
   }
 }
 
