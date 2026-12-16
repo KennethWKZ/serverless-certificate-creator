@@ -369,16 +369,36 @@ class CreateCertificatePlugin {
     );
   }
 
+  delay(ms) {
+    return setTimeout(ms);
+  }
+
   async getCertificateForRemoval(domain) {
     const matches = await this.findCertificates(domain);
-    if (matches.length > 1) {
+    const describe = (certs) =>
+      certs.map((cert) => `${cert.CertificateArn} (${cert.Status})`).join(", ");
+    const live = matches.filter(
+      (cert) => cert.Status === "ISSUED" || cert.Status === "PENDING_VALIDATION"
+    );
+    const candidates = live.length > 0 ? live : matches;
+    if (candidates.length > 1) {
       throw new Error(
-        `serverless-certificate-creator: refusing to remove, ${matches.length} certificates match ${domain}: ${matches
-          .map((cert) => `${cert.CertificateArn} (${cert.Status})`)
-          .join(", ")}. Delete the extra ones in ACM first.`
+        `serverless-certificate-creator: refusing to remove, ${candidates.length} ${live.length > 0 ? "live " : ""}certificates match ${domain}: ${describe(candidates)}. Delete the extra ones in ACM first.`
       );
     }
-    return matches[0];
+    const target = candidates[0];
+    if (target && target.Type !== "AMAZON_ISSUED") {
+      throw new Error(
+        `serverless-certificate-creator: refusing to remove ${target.CertificateArn}: its type is ${target.Type}, only AMAZON_ISSUED certificates are removed. Delete it in ACM by hand.`
+      );
+    }
+    const others = matches.filter((cert) => cert !== target);
+    if (target && others.length > 0) {
+      this.serverless.cli.log(
+        `serverless-certificate-creator: leaving other certificates for ${domain} in place: ${describe(others)}`
+      );
+    }
+    return target;
   }
 
   writeCertificateInfoToFile(certificateArn) {
@@ -414,6 +434,12 @@ class CreateCertificatePlugin {
     );
     return this.getExistingOrPendingCertificate(this.domain)
       .then((existingCert) => {
+        if (existingCert && existingCert.Status === "PENDING_VALIDATION") {
+          this.serverless.cli.log(
+            `Certificate for ${this.domain} in ${this.region} is still pending validation with arn "${existingCert.CertificateArn}". Re-running the DNS validation step ...`
+          );
+          return this.validateRequestedCertificate(existingCert.CertificateArn);
+        }
         if (existingCert) {
           this.serverless.cli.log(
             `Certificate for ${this.domain} in ${this.region} already exists with arn "${existingCert.CertificateArn}". Skipping certificate creation ...`
@@ -442,35 +468,10 @@ class CreateCertificatePlugin {
             this.serverless.cli.log(
               `requested cert: ${requestCertificateResponse.CertificateArn}`
             );
-
-            var params = {
-              CertificateArn: requestCertificateResponse.CertificateArn,
-            };
-
-            return setTimeout(10000).then(() =>
-              this.acm
-                .send(new DescribeCertificateCommand(params))
-                .then((certificate) => {
-                  this.serverless.cli.log(
-                    `got cert info: ${certificate.Certificate.CertificateArn} - ${certificate.Certificate.Status}`
-                  );
-                  return this.createRecordSetForDnsValidation(certificate)
-                    .then(() =>
-                      this.tagCertificate(
-                        certificate.Certificate.CertificateArn
-                      )
-                    )
-                    .then(() =>
-                      this.waitUntilCertificateIsValidated(
-                        certificate.Certificate.CertificateArn
-                      )
-                    );
-                })
-                .catch((error) => {
-                  this.serverless.cli.log("could not get cert info", error);
-                  console.log("problem", error);
-                  throw error;
-                })
+            return this.delay(10000).then(() =>
+              this.validateRequestedCertificate(
+                requestCertificateResponse.CertificateArn
+              )
             );
           })
           .catch((error) => {
@@ -481,6 +482,28 @@ class CreateCertificatePlugin {
       })
       .catch((error) => {
         this.serverless.cli.log("could not get certs", error);
+        console.log("problem", error);
+        throw error;
+      });
+  }
+
+  validateRequestedCertificate(certificateArn) {
+    return this.acm
+      .send(new DescribeCertificateCommand({ CertificateArn: certificateArn }))
+      .then((certificate) => {
+        this.serverless.cli.log(
+          `got cert info: ${certificate.Certificate.CertificateArn} - ${certificate.Certificate.Status}`
+        );
+        return this.createRecordSetForDnsValidation(certificate)
+          .then(() => this.tagCertificate(certificate.Certificate.CertificateArn))
+          .then(() =>
+            this.waitUntilCertificateIsValidated(
+              certificate.Certificate.CertificateArn
+            )
+          );
+      })
+      .catch((error) => {
+        this.serverless.cli.log("could not get cert info", error);
         console.log("problem", error);
         throw error;
       });
@@ -520,7 +543,18 @@ class CreateCertificatePlugin {
                 this.serverless.cli.log(
                   `deleted cert: ${existingCert.CertificateArn}`
                 );
-                return this.deleteRecordSetForDnsValidation(certificate);
+                return this.deleteRecordSetForDnsValidation(certificate).catch(
+                  (error) => {
+                    this.serverless.cli.log(
+                      `the certificate is deleted but its DNS validation record(s) were not; remove them by hand: ${this.validationRecords(certificate)
+                        .map((r) => `${r.Type} ${r.Name} ${r.Value}`)
+                        .join("; ")}`
+                    );
+                    throw error instanceof Error
+                      ? error
+                      : new Error(String(error));
+                  }
+                );
               })
           )
           .catch((error) => {
@@ -569,7 +603,7 @@ class CreateCertificatePlugin {
         );
 
         if (hostedZones.length == 0) {
-          throw "no hosted zone for domain found";
+          throw new Error("no hosted zone for domain found");
         }
 
         return hostedZones.map(({ Id, Name }) => {
@@ -586,6 +620,56 @@ class CreateCertificatePlugin {
       });
   }
 
+  validationRecords(certificate) {
+    const records = new Map();
+    for (const option of certificate.Certificate.DomainValidationOptions || []) {
+      if (option.ResourceRecord) {
+        records.set(
+          `${option.ResourceRecord.Type}-${option.ResourceRecord.Name}`,
+          option.ResourceRecord
+        );
+      }
+    }
+    return [...records.values()];
+  }
+
+  /**
+   * Looks up one record by name and type; returns it when its values include the given one.
+   * Unless strict, a failed lookup (for example no route53:ListResourceRecordSets) counts as not found.
+   */
+  async findValidationRecord(hostedZoneId, record, { strict = false } = {}) {
+    const normalize = (name) => String(name).toLowerCase().replace(/\.$/, "");
+    try {
+      const { ResourceRecordSets = [] } = await this.route53.send(
+        new ListResourceRecordSetsCommand({
+          HostedZoneId: hostedZoneId,
+          StartRecordName: record.Name,
+          StartRecordType: record.Type,
+          MaxItems: "1",
+        })
+      );
+      const found = ResourceRecordSets[0];
+      if (
+        found &&
+        found.Type === record.Type &&
+        normalize(found.Name) === normalize(record.Name) &&
+        (found.ResourceRecords || []).some(
+          (r) => normalize(r.Value) === normalize(record.Value)
+        )
+      ) {
+        return found;
+      }
+    } catch (error) {
+      if (strict) {
+        throw error;
+      }
+      this.serverless.cli.log(
+        `could not look up record ${record.Name} in hosted zone ${hostedZoneId} (${error.message || error}), continuing without it`
+      );
+    }
+    return undefined;
+  }
+
   /**
    * create the record set required for valdiation type dns. the certificate has the necessary information.
    * at least a short time after the cert has been created, thats why you should delay this call a bit after u created a new cert
@@ -594,53 +678,33 @@ class CreateCertificatePlugin {
     return this.getHostedZoneIds().then((hostedZoneIds) => {
       return Promise.all(
         hostedZoneIds.map(async ({ hostedZoneId, Name }) => {
-          const existingRecords = this.rewriteRecords
-            ? []
-            : await this.listResourceRecordSets(hostedZoneId);
-          const normalize = (name) => String(name).toLowerCase().replace(/\.$/, "");
-          let changes = Array.from(
-            certificate.Certificate.DomainValidationOptions.filter(
-              ({ DomainName }) => DomainName.endsWith(Name)
+          const wanted = (certificate.Certificate.DomainValidationOptions || [])
+            .filter(
+              ({ DomainName, ResourceRecord }) =>
+                ResourceRecord && DomainName.endsWith(Name)
             )
-              // Ensure unique Type-Name pairs
-              .reduce(
-                (map, record) =>
-                  map.set(
-                    `${record.ResourceRecord.Type}-${record.ResourceRecord.Name}`,
-                    record
-                  ),
-                new Map()
-              )
-              .values()
-          ).map((x) => {
-            return {
+            .map(({ ResourceRecord }) => ResourceRecord);
+          const unique = new Map(
+            wanted.map((r) => [`${r.Type}-${r.Name}`, r])
+          );
+          const changes = [];
+          for (const record of unique.values()) {
+            if (
+              !this.rewriteRecords &&
+              (await this.findValidationRecord(hostedZoneId, record))
+            ) {
+              continue;
+            }
+            changes.push({
               Action: this.rewriteRecords ? "UPSERT" : "CREATE",
               ResourceRecordSet: {
-                Name: x.ResourceRecord.Name,
-                ResourceRecords: [
-                  {
-                    Value: x.ResourceRecord.Value,
-                  },
-                ],
+                Name: record.Name,
+                ResourceRecords: [{ Value: record.Value }],
                 TTL: 60,
-                Type: x.ResourceRecord.Type,
+                Type: record.Type,
               },
-            };
-          });
-
-          changes = changes.filter(
-            ({ ResourceRecordSet: wanted }) =>
-              !existingRecords.some(
-                (x) =>
-                  x.Type === wanted.Type &&
-                  normalize(x.Name) === normalize(wanted.Name) &&
-                  (x.ResourceRecords || []).some(
-                    (r) =>
-                      normalize(r.Value) ===
-                      normalize(wanted.ResourceRecords[0].Value)
-                  )
-              )
-          );
+            });
+          }
           if (changes.length === 0) {
             this.serverless.cli.log(
               "dns validation record(s) already exist with the same value, nothing to create"
@@ -681,133 +745,62 @@ class CreateCertificatePlugin {
   deleteRecordSetForDnsValidation(certificate) {
     return this.getHostedZoneIds().then((hostedZoneIds) => {
       return Promise.all(
-        hostedZoneIds.map(({ hostedZoneId, Name }) => {
-          // Make sure the recordset exist before batching up a delete (in case they got manually deleted),
-          // otherwise the whole batch will fail
-          return this.listResourceRecordSets(hostedZoneId).then(
-            (existingRecords) => {
-              let changes = Array.from(
-                certificate.Certificate.DomainValidationOptions.filter(
-                  ({ DomainName }) => DomainName.endsWith(Name)
-                )
-                  .map((opt) => opt)
-                  // Ensure unique record Type-Name pairs
-                  .reduce(
-                    (map, record) =>
-                      record.ResourceRecord
-                        ? map.set(
-                            `${record.ResourceRecord.Type}-${record.ResourceRecord.Name}`,
-                            record
-                          )
-                        : map,
-                    new Map()
-                  )
-                  .values()
-              )
-                .filter(({ DomainName }) => DomainName?.endsWith(Name))
-                .map((opt) => opt.ResourceRecord)
-                .filter((record) =>
-                  existingRecords.find(
-                    (x) => x.Name === record.Name && x.Type === record.Type
-                  )
-                )
-                .map((record) => {
-                  return {
-                    Action: "DELETE",
-                    ResourceRecordSet: {
-                      Name: record.Name,
-                      ResourceRecords: [
-                        {
-                          Value: record.Value,
-                        },
-                      ],
-                      TTL: 60,
-                      Type: record.Type,
-                    },
-                  };
-                });
-
-              if (changes.length === 0) {
-                this.serverless.cli.log(
-                  "no matching dns validation record(s) found in route53"
-                );
-                return;
-              }
-
-              var params = {
-                ChangeBatch: {
-                  Changes: changes,
-                },
-                HostedZoneId: hostedZoneId,
-              };
-              return this.route53
-                .send(new ChangeResourceRecordSetsCommand(params))
-                .then((recordSetResult) => {
-                  this.serverless.cli.log(
-                    `${changes.length} dns validation record(s) deleted`
-                  );
-                })
-                .catch((error) => {
-                  this.serverless.cli.log(
-                    "could not delete record set(s) for dns validation",
-                    error
-                  );
-                  console.log("problem", error);
-                  throw error;
-                });
-            }
+        hostedZoneIds.map(async ({ hostedZoneId, Name }) => {
+          const wanted = this.validationRecords(certificate).filter((r) =>
+            (certificate.Certificate.DomainValidationOptions || []).some(
+              (o) =>
+                o.ResourceRecord === r && o.DomainName?.endsWith(Name)
+            )
           );
+          const changes = [];
+          for (const record of wanted) {
+            const found = await this.findValidationRecord(hostedZoneId, record, {
+              strict: true,
+            });
+            if (found) {
+              changes.push({
+                Action: "DELETE",
+                ResourceRecordSet: {
+                  Name: found.Name,
+                  ResourceRecords: found.ResourceRecords,
+                  TTL: found.TTL ?? 60,
+                  Type: found.Type,
+                },
+              });
+            }
+          }
+
+          if (changes.length === 0) {
+            this.serverless.cli.log(
+              "no matching dns validation record(s) found in route53"
+            );
+            return;
+          }
+
+          var params = {
+            ChangeBatch: {
+              Changes: changes,
+            },
+            HostedZoneId: hostedZoneId,
+          };
+          return this.route53
+            .send(new ChangeResourceRecordSetsCommand(params))
+            .then((recordSetResult) => {
+              this.serverless.cli.log(
+                `${changes.length} dns validation record(s) deleted`
+              );
+            })
+            .catch((error) => {
+              this.serverless.cli.log(
+                "could not delete record set(s) for dns validation",
+                error
+              );
+              console.log("problem", error);
+              throw error;
+            });
         })
       );
     });
-  }
-
-  /**
-   * Lists up all resource recordsets in the given route53 hosted zone.
-   */
-  listResourceRecordSets(hostedZoneId) {
-    var initialParams = {
-      HostedZoneId: hostedZoneId,
-    };
-
-    this.serverless.cli.log(
-      "listing existing record sets in hosted zone",
-      hostedZoneId
-    );
-
-    let listRecords = (params) =>
-      this.route53
-        .send(new ListResourceRecordSetsCommand(params))
-        .then(
-          ({
-            ResourceRecordSets,
-            IsTruncated,
-            NextRecordName,
-            NextRecordType,
-            NextRecordIdentifier,
-          }) => {
-            if (IsTruncated) {
-              let listMoreParams = Object.assign(params, {
-                StartRecordName: NextRecordName,
-                StartRecordType: NextRecordType,
-              });
-              // Resource record sets that have a routing policy other than simple, should not be the case for our DNS validation records
-              if (NextRecordIdentifier) {
-                listMoreParams = Object.assign(listMoreParams, {
-                  StartRecordIdentifier: NextRecordIdentifier,
-                });
-              }
-
-              return listRecords(listMoreParams).then((moreRecords) =>
-                ResourceRecordSets.concat(moreRecords)
-              );
-            } else {
-              return ResourceRecordSets;
-            }
-          }
-        );
-
-    return listRecords(initialParams);
   }
 
   /**

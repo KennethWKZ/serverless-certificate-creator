@@ -9,17 +9,22 @@ const cert = (n, Status, extra = {}, DomainName = DOMAIN) => ({
   CertificateArn: arn(n),
   DomainName,
   Status,
-  ...Object.fromEntries(Object.entries(extra).map(([k, v]) => [k, d(v)])),
+  Type: "AMAZON_ISSUED",
+  ...Object.fromEntries(
+    Object.entries(extra).map(([k, v]) => [k, /(At|Before|After)$/.test(k) ? d(v) : v])
+  ),
 });
 const record = { Name: "_abc.orbit.example.com.", Type: "CNAME", Value: "_def.acm-validations.aws." };
 const describeResult = (n) => ({
   Certificate: {
     CertificateArn: arn(n),
-    DomainValidationOptions: [{ DomainName: DOMAIN, ResourceRecord: record }],
+    DomainValidationOptions: [
+      { DomainName: DOMAIN, ResourceRecord: record, ValidationStatus: "SUCCESS" },
+    ],
   },
 });
 
-function build(summaries, { config = {}, pages, records = [], utils, version = "3.0.0" } = {}) {
+function build(summaries, { config = {}, pages, records = [], utils, version = "3.0.0", describe, r53list, requestOk = false } = {}) {
   const logs = [];
   const out = [];
   const calls = [];
@@ -51,9 +56,14 @@ function build(summaries, { config = {}, pages, records = [], utils, version = "
       };
     }
     if (name === "DescribeCertificateCommand") {
-      return describeResult(cmd.input.CertificateArn.split("/")[1]);
+      return describe
+        ? describe(cmd)
+        : describeResult(cmd.input.CertificateArn.split("/")[1]);
     }
     if (name === "RequestCertificateCommand") {
+      if (requestOk) {
+        return { CertificateArn: arn(99) };
+      }
       throw new Error("REQUEST_CERTIFICATE_CALLED");
     }
     return {};
@@ -65,7 +75,16 @@ function build(summaries, { config = {}, pages, records = [], utils, version = "
       return { HostedZones: [{ Id: "/hostedzone/Z1", Name: "example.com." }] };
     }
     if (name === "ListResourceRecordSetsCommand") {
-      return { ResourceRecordSets: records, IsTruncated: false };
+      if (r53list) {
+        return r53list(cmd);
+      }
+      const norm = (n) => n.toLowerCase().replace(/\.$/, "");
+      const start = cmd.input.StartRecordName ? norm(cmd.input.StartRecordName) : "";
+      const rest = records
+        .filter((r) => norm(r.Name) >= start)
+        .sort((a, b) => norm(a.Name).localeCompare(norm(b.Name)));
+      const max = Number(cmd.input.MaxItems || 100);
+      return { ResourceRecordSets: rest.slice(0, max), IsTruncated: rest.length > max };
     }
     return {};
   };
@@ -73,6 +92,7 @@ function build(summaries, { config = {}, pages, records = [], utils, version = "
     await plugin.initializeVariables();
     plugin.acm = { send: acm };
     plugin.route53 = { send: route53 };
+    plugin.delay = async () => {};
     return plugin;
   };
   const names = () => calls.map((c) => c.name);
@@ -359,10 +379,23 @@ describe("deleteCertificate", () => {
     }
   });
 
-  it("refuses when an ISSUED and a dead certificate both match", async () => {
-    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "EXPIRED")]);
+  it("removes the one live certificate and logs the dead ones left in place (L-a)", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "EXPIRED"), cert(3, "FAILED")], { records: dnsRecords });
+    await t.plugin.deleteCertificate();
+    const del = t.calls.find((c) => c.name === "DeleteCertificateCommand");
+    assert.equal(del.input.CertificateArn, arn(1));
+    assert.ok(t.logs.some((l) => l.includes("leaving other certificates") && l.includes(arn(2)) && l.includes(arn(3))));
+  });
+
+  it("still refuses on two dead certificates and no live one", async () => {
+    const t = await ready([cert(1, "EXPIRED"), cert(2, "FAILED")]);
     await assert.rejects(t.plugin.deleteCertificate(), /refusing to remove/);
     assert.ok(!t.names().includes("DeleteCertificateCommand"));
+  });
+
+  it("refuses an ISSUED plus a PENDING_VALIDATION certificate (two live)", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" }), cert(2, "PENDING_VALIDATION")]);
+    await assert.rejects(t.plugin.deleteCertificate(), /2 live certificates/);
   });
 
   it("deletes the certificate first, then the validation DNS records (M2)", async () => {
@@ -399,5 +432,144 @@ describe("deleteCertificate", () => {
     await t.plugin.deleteCertificate();
     assert.ok(!t.names().includes("DeleteCertificateCommand"));
     assert.ok(t.logs.some((l) => l.includes("does not exist")));
+  });
+});
+
+const imported = (n, Status = "ISSUED") => ({ ...cert(n, Status, { NotBefore: "2026-01-01" }), Type: "IMPORTED" });
+
+describe("imported certificates (R1)", () => {
+  for (const status of ["ISSUED", "EXPIRED"]) {
+    it(`remove-cert refuses a lone ${status} imported certificate before any ACM or Route 53 call`, async () => {
+      const t = await ready([imported(1, status)], {
+        describe: (cmd) => ({ Certificate: { CertificateArn: cmd.input.CertificateArn, Type: "IMPORTED" } }),
+      });
+      await assert.rejects(t.plugin.deleteCertificate(), (e) => {
+        assert.ok(e.message.includes(arn(1)) && e.message.includes("IMPORTED"));
+        return true;
+      });
+      assert.deepEqual(t.names().filter((n) => n !== "ListCertificatesCommand"), []);
+    });
+  }
+
+  it("the DNS steps tolerate a certificate without DomainValidationOptions", async () => {
+    const t = await ready([]);
+    const bare = { Certificate: { CertificateArn: arn(1), Type: "IMPORTED" } };
+    await t.plugin.createRecordSetForDnsValidation(bare);
+    await t.plugin.deleteRecordSetForDnsValidation(bare);
+    assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+});
+
+describe("validation record lookup (L-c, R2)", () => {
+  const other = { Name: "_zzz.orbit.example.com.", Type: "CNAME", ResourceRecords: [{ Value: "zzz." }] };
+  const same = { Name: record.Name, Type: "CNAME", TTL: 60, ResourceRecords: [{ Value: record.Value }] };
+
+  it("looks up one record by name and type, not the whole zone", async () => {
+    const t = await ready([]);
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    const list = t.calls.find((c) => c.name === "ListResourceRecordSetsCommand");
+    assert.equal(list.input.StartRecordName, record.Name);
+    assert.equal(list.input.StartRecordType, "CNAME");
+    assert.equal(list.input.MaxItems, "1");
+    assert.equal(t.names().filter((n) => n === "ListResourceRecordSetsCommand").length, 1);
+  });
+
+  it("compares the returned record's name: a different next record does not count as found", async () => {
+    const t = await ready([], { records: [other] });
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    assert.ok(t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+
+  it("finds the record even when the zone is truncated and the match differs in case and trailing dot", async () => {
+    const t = await ready([], {
+      r53list: async () => ({
+        ResourceRecordSets: [{ Name: record.Name.toUpperCase().replace(/\.$/, ""), Type: "CNAME", ResourceRecords: [{ Value: record.Value.toUpperCase() }] }],
+        IsTruncated: true,
+        NextRecordName: "zzz",
+        NextRecordType: "A",
+      }),
+    });
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+
+  it("falls back to a plain CREATE with a warning when the lookup is denied (R2a)", async () => {
+    const t = await ready([], {
+      r53list: async () => {
+        throw new Error("AccessDenied: route53:ListResourceRecordSets");
+      },
+    });
+    await t.plugin.createRecordSetForDnsValidation(describeResult(1));
+    const change = t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand");
+    assert.equal(change.input.ChangeBatch.Changes[0].Action, "CREATE");
+    assert.ok(t.logs.some((l) => l.includes("could not look up record") && l.includes("AccessDenied")));
+  });
+
+  it("delete: a denied lookup is an error after the certificate is gone, and the record is logged (L-b)", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })], {
+      r53list: async () => {
+        throw new Error("AccessDenied");
+      },
+    });
+    await assert.rejects(t.plugin.deleteCertificate(), /AccessDenied/);
+    assert.ok(t.names().includes("DeleteCertificateCommand"));
+    assert.ok(t.logs.some((l) => l.includes("remove them by hand") && l.includes(record.Name) && l.includes(record.Value)));
+  });
+
+  it("delete: no hosted zone throws an Error (not a string) and logs the record (L-b)", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })], { config: { hostedZoneIds: ["Z-other"] } });
+    await assert.rejects(t.plugin.deleteCertificate(), (e) => {
+      assert.ok(e instanceof Error);
+      assert.match(e.message, /no hosted zone/);
+      return true;
+    });
+    assert.ok(t.logs.some((l) => l.includes("remove them by hand") && l.includes(record.Name)));
+  });
+
+  it("delete sends the stored record set (its TTL and values) in the DELETE", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })], { records: [other, { ...same, TTL: 300 }] });
+    await t.plugin.deleteCertificate();
+    const change = t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand");
+    assert.equal(change.input.ChangeBatch.Changes.length, 1);
+    assert.equal(change.input.ChangeBatch.Changes[0].ResourceRecordSet.TTL, 300);
+  });
+});
+
+describe("create-cert past RequestCertificate and pending repair (R2)", () => {
+  it("requests, describes, creates the record, tags and waits for validation", async () => {
+    const t = await ready([], { requestOk: true, config: { tags: { team: "x" } } });
+    await t.plugin.createCertificate();
+    const order = t.names();
+    for (const [a, b] of [
+      ["RequestCertificateCommand", "DescribeCertificateCommand"],
+      ["DescribeCertificateCommand", "ChangeResourceRecordSetsCommand"],
+      ["ChangeResourceRecordSetsCommand", "AddTagsToCertificateCommand"],
+    ]) {
+      assert.ok(order.indexOf(a) !== -1 && order.indexOf(a) < order.indexOf(b), `${a} before ${b}`);
+    }
+    assert.ok(t.logs.some((l) => l.includes("successfully created and validated")));
+  });
+
+  it("re-runs the DNS step for an existing PENDING_VALIDATION certificate without a new request", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")]);
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("RequestCertificateCommand"));
+    const change = t.calls.find((c) => c.name === "ChangeResourceRecordSetsCommand");
+    assert.equal(change.input.ChangeBatch.Changes[0].ResourceRecordSet.Name, record.Name);
+  });
+
+  it("the pending repair is idempotent when the record already exists", async () => {
+    const t = await ready([cert(1, "PENDING_VALIDATION")], {
+      records: [{ Name: record.Name, Type: "CNAME", ResourceRecords: [{ Value: record.Value }] }],
+    });
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("ChangeResourceRecordSetsCommand"));
+  });
+
+  it("leaves an existing ISSUED certificate alone (tag only)", async () => {
+    const t = await ready([cert(1, "ISSUED", { NotBefore: "2026-01-01" })]);
+    await t.plugin.createCertificate();
+    assert.ok(!t.names().includes("DescribeCertificateCommand"));
+    assert.ok(!t.names().includes("RequestCertificateCommand"));
   });
 });
