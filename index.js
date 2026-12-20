@@ -1,11 +1,10 @@
 "use strict";
 import chalk from "chalk";
 import fs from "fs";
-import { mkdirp } from "mkdirp";
 import { setTimeout } from "node:timers/promises";
 import path from "path";
 import semver from "semver";
-import YAML from "yamljs";
+import YAML from "yaml";
 
 // AWS SDK v3 imports
 import {
@@ -424,7 +423,7 @@ class CreateCertificatePlugin {
       Domain: this.domain,
     };
     try {
-      mkdirp.sync(path.dirname(this.certInfoFileName));
+      fs.mkdirSync(path.dirname(this.certInfoFileName), { recursive: true });
       this.serverless.cli.log(
         `Writing certificate info to ${this.certInfoFileName}`
       );
