@@ -12,7 +12,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "deploy": "np --no-tests"
+    "deploy": "np --no-publish"
   },
   "author": "kennethwkz",
   "license": "MIT",
@@ -28,7 +28,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kennethwkz/serverless-certificate-creator.git"
+    "url": "git+https://github.com/KennethWKZ/serverless-certificate-creator.git"
   },
   "bugs": {
     "url": "https://github.com/kennethwkz/serverless-certificate-creator/issues"
